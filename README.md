@@ -25,7 +25,7 @@
 
 ---
 
-## 功能与行为（v0.2.2 对齐官方 InsCode v2.4.5 与 TaoToken 网页额度）
+## 功能与行为（v0.2.3 对齐官方 InsCode v2.4.5，余额只展示 5 小时套餐窗口）
 
 - **浏览器 OAuth 登录**（主推荐，完全对齐官方 `auth.rs`）：
   1. 插件生成 UUID v4 `sid` 与 `deviceId`，打开 `https://taotoken.net/oauth?sid=<sid>`（仅 `sid` 一个 query 参数），`sid` 有效期 300 秒、轮询间隔 2 秒（与官方一致）；
@@ -33,7 +33,7 @@
   3. **官方状态机**：只有 `EXPIRED`、`CONSUMED` 是失败终态；`WAITING`/`PENDING`/其它未知状态一律继续 `pending`；HTTP 401/5xx、`code != 200` 与网络/解析错误均按官方 `transient_error` 语义返回 `pending`（进度提示写入宿主字段 `hint`）；
   4. `SUCCESS` 持久化：`apiKey`（兼容 `apikey`）、OAuth 令牌 `accessToken`（来自官方字段 `data.token`）、`tokenExpiresAt`、`keyId`/`signKey`/`signKeyExpireAt`（兼容 `key_id`/`sign_key`/`expire_at`）、`deviceId` 与 `sid`（仅留档）；**登录成功后不再调用 `/complete`**（与官方一致，`/complete` 只是会话认领接口，事后回 `WAITING` 很正常）。
 - **手动 API Key 表单**（备用）：
-  - 必填 `apiKey`；可选填 `keyId`、`signKey`（base64）、`deviceId`、`webToken`（查网页赠送免费 Tokens 用，支持整段粘贴 JSON）以及可选 `accessToken`/`tokenExpiresAt`。兼容 `key_id`/`sign_key` 别名与嵌套 `signKey` 对象。
+  - 必填 `apiKey`；可选填 `keyId`、`signKey`（base64）、`deviceId`、`webToken`（旧版网页 token 字段，保留兼容；当前余额展示已不再使用）以及可选 `accessToken`/`tokenExpiresAt`。兼容 `key_id`/`sign_key` 别名与嵌套 `signKey` 对象。
   - **限制**：对话需 `keyId` + `signKey` 签名（缺失时本地提前提示）；无 OAuth `accessToken` 的手动账号不触发后台续期，`token.refresh` 返回标准 `credential_refresh_unavailable`（宿主映射 `NoUsageRetry` 而**不是**重登）。若官方额度接口接受 `apiKey` 做 Bearer，也会实时显示 5h 额度，否则走快照或用量提示。
   - 账号身份 `identity` 由稳定用户 ID/用户名或 API Key 哈希生成，**与显示昵称/备注名无关**，连续添加多把不同的 Key 不会互相覆盖。
 - **对话转发**（`POST https://api.taotoken.net/coding/v1/chat/completions`）：
@@ -42,7 +42,7 @@
   - `User-Agent: InsCode/2.4.5(atomcode/5.2.3)`（官方内嵌 `atomcode` 包版本），并在宿主传入 `session` 时携带条件头 `x-atomcode-session-id`；
   - 按宿主契约强制 `stream: true`；**不注入 `stream_options`**（官方二进制中该字段出现 0 次，已证实官方不发）；
   - **首段缓冲**：出现真实文本/思考/工具调用或缓冲超 64 KiB 前不发 `stream_head(200)`，上游业务错误/内容审核/401 可在头部提交前交给宿主自动续签重试或换号；对话 401 / 签名被拒被宿主 `auth -> refresh_then_switch` 规则捕获时会先调 `token.refresh` 续签 `signKey` 再在原账号重试一次。
-- **模型可用性与错误分类**（`v0.2.2` 修复）：
+- **模型可用性与错误分类**（`v0.2.3` 修复）：
   - 内置默认模型 id 改为官方客户端实际使用的 **`deepseek-flash`**（本机官方 `taotoken.json` 的 `enabled_models` 亦为它）；旧版静态兜底的 `deepseek-v4-flash` 在部分账号上会被上游以 HTTP 429 `deepseek_for_coding requires active Coding Plan quota` 拒绝，并不是「5 小时窗口已达上限」。
   - 旧 id 命中「模型需要有效 Coding Plan」且账号 `supportModels` 明确包含 `deepseek-flash` 时，自动按别名重试一次；不满足条件不静默替换。
   - 非额度类的 429（如模型级 Coding Plan 限制）不再伪装成「当前额度窗口已达上限，等待窗口重置」，而是保留上游原文并kind 返回宿主允许的 `fatal`、code 返回宿主识别的 `account_model_unavailable`（避免宿主按额度冷却模型 1 小时；不要发明第五种 kind，宿主 ErrorClass 是封闭枚举）；真正 429 额度/限流仍返回 `inscode_quota_limited`。
@@ -51,12 +51,11 @@
   - 无 `supportModels` 快照时按 Key 拉 `GET https://api.taotoken.net/coding/v1/models`（失败回落 `GET https://api.taotoken.net/v1/models`）：GET、纯 `Bearer <apiKey>`、不签名、带 `x-inscode-tt-request-id`；兼容 `data` / `models` 数组信封与 `context_len`；
   - 拉取失败返回 `refreshed: false` 保留宿主现有清单，**不把静态兜底伪装成 `remote: true`**；模型 id 保留含 `/` 的完整原始字符串；
   - **上下文窗口（`maxInputTokens`）不硬写兜底值**：只在上游显式给出有效窗口（`context_len`、`contextLen`、`ext.contextLen`、`context_window` 等）时写入；未知时一律**省略 `maxInputTokens`**，交主程序 `models.dev` 或用户覆盖，绝不硬写 128K 或 1M。
-- **各模型赠送免费 Tokens 查询**（`v0.2.2` 新增，对应网页「当前模型剩余免费 Tokens：100,000 / 100,000」）：
-  - 数据源与 TaoToken 网页模型体验配额条（`ModelExperienceQuotaBar`）完全同源：`POST https://api.taotoken.net/v1/goods/models/model_detail`，请求体 `{"modelName": "<模型 id>"}`；按网页 `Jn()` 规则从 `data.goods` 提取 `left`（剩余）与 `free`（总量）（优先 `goods.ext`，缺失从 `goods` 顶层补）。
-  - **凭据自动选择与可选 `webToken`**：按序尝试 `webToken`（网页原样 `Authorization: <token>` + `x-auth-type: taotoken` 头）→ OAuth `accessToken`（`Bearer` / 裸 token）→ `apiKey`（`Bearer`）；401/403 自动换下一种格式，首个返回合法 `goods` 的凭据自动锁定给本次其余模型复用。
-  - **可选填 `webToken`**：在「手动填写 API Key」表单里新增可选栏「网页 token」。可直接粘贴网页 `localStorage.userInfo.token`，**也可整段粘贴 `{"token":"...","refreshToken":...}` JSON**（插件自动提取 `token`）。不填不影响对话与其它额度。
-  - **展示方式与诚实兜底**：只有 `left`（剩余）非空才生成额度读数，**绝不把静态模板总量 `free` 冒充成剩余余额**；每张卡片显示「`<model_id>` 免费 Tokens」（`unit: "Tokens"`，`balance`/`remaining` = `left`，`total`/`limit` = `free`），同时写入 `wallets` 与 `quotaSources`（`label` 标题），顶部 `available` + `unit` 显示首个免费模型剩余 Tokens，摘要 `subscription.note` 列出各模型 `left/free`。若只查到 5 小时窗口没有免费 Tokens，5h 卡片照常返回；两者任一实时成功即返回 `Ok`。
-- **5 小时免费额度查询**（`usage.query`，彻底解决登录后查余额报 `WAITING` 的问题）：
+- **不再展示「各模型赠送免费 Tokens」（`v0.2.3` 起停用）**：
+  - 按模型赠送的 100,000 Tokens 额度太小、不够用，且需要额外网页 token / 多次 `model_detail` 请求；按用户要求不再显示。
+  - `usage.query` 不再请求 `POST /v1/goods/models/model_detail`，不再生成 `free_token_quota` 钱包卡片，也不再消费 `webToken`；原解析函数仅作离线测试保留。
+  - `webToken` 表单字段与 `account.normalize` 解析逻辑保留兼容（旧账号配置不报错），但当前版本不展示、不使用它查额度。
+- **5 小时免费额度查询**（`usage.query`，当前唯一展示的余额，彻底解决登录后查余额报 `WAITING` 的问题）：
   - 改用官方账户菜单「套餐用量」同源接口：**`GET https://api.taotoken.net/v1/codex/coding_plan/overview`**（`Authorization: Bearer <accessToken>` + `x-inscode-tt-request-id`，不签名、**不依赖 sid、不调用 `/complete`**）；
   - 解析 `data.buckets` 的 `quotaCode == "5_hour"`（兼容 snake_case 别名）与 `usagePercent`（已用百分比，剩余 `100 - used`），以及 `goodsName`/`planTier`/`periodEnd`；`endTime` 支持 `YYYY-MM-DD HH:mm` 与带秒格式；只输出 5 小时窗口，输出宿主标准 `available`、`wallets`、`windows`、`subscription`、`quotaSources`；
   - **官方 401 / 临期处理在插件内部完成**：`accessToken` 临期 60 秒先自动续期；额度接口 401 时内部刷新 OAuth 令牌并重试一次，**绝不把 401 抛给宿主全局红错链**；
@@ -89,7 +88,7 @@
 
 ### 本地离线安装（未签名第三方包允许安装）
 
-1. 获取或自行构建 `agent2api-wasm-inscode-0.2.2-wasm32-unknown-unknown.zip`。
+1. 获取或自行构建 `agent2api-wasm-inscode-0.2.3-wasm32-unknown-unknown.zip`。
 2. 打开 Agent2API → **插件** → **更多操作 → 从文件安装…**，选择这个 zip。
 3. 安装预览会展示上面的 `origins` 和 `requires`，确认后安装。未签名包会标注为第三方/本地来源（属正常策略，不是伪造签名）。
 4. 前往 **账号** 页面添加 **InsCode**（浏览器登录，或手动填写 API Key 及签名密钥）。
@@ -102,12 +101,12 @@
 
 1. 建立你自己的公开 GitHub 仓库，**仓库根目录**包含 `pack.json`、`wasm.json`、`Cargo.toml`、`src/` 等（不要外层再套一层项目文件夹）；
 2. 在 `pack.json` 中把可选字段 `homepage` 设为你自己的仓库地址（如 `"homepage": "https://github.com/qoqxkaqoq/agent2api-plugin-inscode"`；不设则客户端回退到仓库地址）；
-3. 提交并推送与 `pack.json.version` 一致的 tag：**`v0.2.2`**（版本号同时保持与 `Cargo.toml` 一致）；
-4. 创建**正式 Release**（非 Draft、非 Prerelease，tag `v0.2.2`），上传资产：
-   - `agent2api-wasm-inscode-0.2.2-wasm32-unknown-unknown.zip`
-   - `agent2api-wasm-inscode-0.2.2-wasm32-unknown-unknown.zip.sha256`（建议附带）
+3. 提交并推送与 `pack.json.version` 一致的 tag：**`v0.2.3`**（版本号同时保持与 `Cargo.toml` 一致）；
+4. 创建**正式 Release**（非 Draft、非 Prerelease，tag `v0.2.3`），上传资产：
+   - `agent2api-wasm-inscode-0.2.3-wasm32-unknown-unknown.zip`
+   - `agent2api-wasm-inscode-0.2.3-wasm32-unknown-unknown.zip.sha256`（建议附带）
 5. 若希望参与社区自动收录，再给仓库添加 GitHub Topic **`agent2api-plugin`**，并确保 `id` 不与其他已收录插件冲突。
-6. 本仓库附带了 `.github/workflows/release.yml`：推送 `v<version>` 标签（如 `git tag v0.2.2 && git push origin v0.2.2`）即会自动跑全部测试和沙箱冒烟测试，构建并上传规范命名的安装包与 `.sha256` 到对应 Release。
+6. 本仓库附带了 `.github/workflows/release.yml`：推送 `v<version>` 标签（如 `git tag v0.2.3 && git push origin v0.2.3`）即会自动跑全部测试和沙箱冒烟测试，构建并上传规范命名的安装包与 `.sha256` 到对应 Release。
 
 > **发版后不要重新打包覆盖同名 Release 资产**：客户端社区目录会强校验 `asset.sha256`，替换字节会导致摘要漂移而拒绝安装。
 
@@ -124,14 +123,14 @@ node scripts/pack.mjs
 1. `cargo test --locked`（52 个 Rust 单元测试：签名向量、错误分类、时间解析、账号身份隔离、字段映射等）；
 2. `cargo build --release --target wasm32-unknown-unknown --locked`（显式独立 `target-dir` + 解析 Cargo JSON 产物路径，不受外层目录或其他 Cargo workspace 干扰）；
 3. WASM 魔数/大小、导入模块（仅允许 `agent2api`，无 WASI）、必需导出（`memory`、`a2a_abi_version`、`a2a_alloc`、`a2a_call`、`a2a_message_limit`）检查；
-4. `scripts/smoke-wasm.mjs`：在 Node 内置 V8 WebAssembly 引擎中真实实例化 `.wasm` 跑 23 组沙箱集成测试（可用 `--skip-smoke` 跳过）；
+4. `scripts/smoke-wasm.mjs`：在 Node 内置 V8 WebAssembly 引擎中真实实例化 `.wasm` 跑 20 组沙箱集成测试（可用 `--skip-smoke` 跳过）；
 5. 严格 JSON 校验（拒绝重复键、UTF-8 BOM、超深嵌套）、收集图标与 `licenses/` 许可文本、生成确定性 Deflate 安装包；
 6. 自校验 ZIP 本地头/中央目录一致性、ASCII 安全路径、无 `ui/`、根级 `pack.json`/`wasm.json`/入口 `.wasm` 齐全。
 
 输出位置：
 ```text
-dist/agent2api-wasm-inscode-0.2.2-wasm32-unknown-unknown.zip
-dist/agent2api-wasm-inscode-0.2.2-wasm32-unknown-unknown.zip.sha256
+dist/agent2api-wasm-inscode-0.2.3-wasm32-unknown-unknown.zip
+dist/agent2api-wasm-inscode-0.2.3-wasm32-unknown-unknown.zip.sha256
 ```
 
 也可以单独对已有的 `.wasm` 跑沙箱测试：

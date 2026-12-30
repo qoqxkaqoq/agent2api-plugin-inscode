@@ -261,14 +261,6 @@ class MockHost {
   }
 }
 
-function pushEmptyGoodsDefault(host) {
-  host.pushHttp({
-    urlMatch: '/v1/goods/models/model_detail',
-    repeat: true,
-    body: { code: 200, msg: 'success', data: { goods: { free: 100000, left: null } } },
-  })
-}
-
 async function loadModule(bytes) {
   return WebAssembly.compile(bytes)
 }
@@ -349,7 +341,7 @@ async function main() {
     }
   }
 
-  console.log(`运行 WASM 沙箱集成测试（v0.2.2 含免费 Tokens / 模型可用性修复）：${wasmPath}`)
+  console.log(`运行 WASM 沙箱集成测试（v0.2.3 仅展示 5 小时套餐窗口）：${wasmPath}`)
 
   await test('init / provider.info 元数据与能力声明完整', () => {
     const init = rpc('init')
@@ -362,7 +354,7 @@ async function main() {
     assert(!('maxInputTokens' in meta.default_models[0]), '默认兜底不应硬写 maxInputTokens')
   })
 
-  await test('auth.methods 标签为字符串且含可选 webToken 字段', () => {
+  await test('auth.methods 标签为字符串且含可选字段（webToken 保留兼容）', () => {
     for (const locale of ['zh-CN', 'en-US']) {
       const reply = rpc('admin.action', { action: 'auth.methods', payload: { locale } })
       assert(reply.result, JSON.stringify(reply.error || reply))
@@ -564,14 +556,14 @@ async function main() {
   host.accounts.get(oauthCtx.accountId).secret.models = []
   host.catalogs.set(oauthCtx.accountId, null)
 
-  await test('usage.query 实时 5h 额度走 /v1/codex/coding_plan/overview（免费 Tokens 无 left 时不干扰）', () => {
+  await test('usage.query 只展示 5h 额度：不再请求 model_detail，也不展示按模型赠送 Tokens', () => {
     const rec = host.accounts.get(oauthCtx.accountId)
+    rec.secret.accessToken = 'oauth-access-token-refreshed-002'
+    rec.secret.tokenExpiresAt = String(host.now + 3_600_000)
     rec.secret.buckets = [{ quotaCode: '5_hour', usagePercent: 10, endTime: '2026-10-29 03:30:05' }]
-    rec.secret.models = ['m-free']
+    rec.secret.models = ['deepseek-flash']
     host.sessions.clear()
     host.resetHttp()
-    pushEmptyGoodsDefault(host)
-    const updatesBefore = host.accountUpdateCalls.length
     host.pushHttp({
       urlMatch: 'coding_plan/overview',
       body: {
@@ -587,29 +579,36 @@ async function main() {
     })
     const reply = rpc('usage.query', { account: oauthCtx.accountId })
     assert(reply.result, JSON.stringify(reply.error || reply))
-    assert(Math.abs(reply.result.available - 75) < 1e-9)
+    assert(Math.abs(reply.result.available - 75) < 1e-9, '主余额应为 5h 剩余百分比')
+    assert.equal(reply.result.unit, '%')
     assert.equal(reply.result.wallets.length, 1)
+    assert.equal(reply.result.wallets[0].type, 'rolling_window')
+    assert.equal(reply.result.windows.length, 1)
+    assert.equal(reply.result.windows[0].window, '5h')
     assert.equal(reply.result.subscription.status, 'active')
     assert.equal(reply.result.subscription.planName, 'InsCode Free')
+    assert(!reply.result.freeTokens, '已停止展示按模型赠送 Tokens')
+    assert(!reply.result.wallets.some(w => w.type === 'free_token_quota'), '不应再生成免费 Tokens 卡片')
 
+    const detailCalls = host.httpLog.filter(l => l.params.url === MODEL_DETAIL_URL)
+    assert.equal(detailCalls.length, 0, 'usage.query 不得再请求 model_detail')
     const overviewCalls = host.httpLog.filter(l => l.params.url === OVERVIEW_URL)
     assert.equal(overviewCalls.length, 1, '5h 实时查询只打一次 overview')
     assert(!host.httpLog.some(l => l.params.url.includes('/complete')), 'usage.query 绝不调 /complete')
     const sent = overviewCalls[0].params
     assert.equal(sent.method, 'GET')
-    assert.equal(sent.headers.authorization, 'Bearer oauth-access-token-initial-001')
+    assert.equal(sent.headers.authorization, 'Bearer oauth-access-token-refreshed-002')
     assert(!('x-tt-sign' in sent.headers) && !('x-tt-device-id' in sent.headers))
     assert(sent.body == null)
-    assert.equal(host.accountUpdateCalls.length, updatesBefore)
   })
 
   await test('usage.query：overview 401 内部触发官方 /auth/token/refresh 并自动重试一次，CAS 写回 accessToken 与 signKey', () => {
     const rec = host.accounts.get(oauthCtx.accountId)
+    rec.secret.accessToken = 'oauth-access-token-before-refresh-001'
     rec.secret.tokenExpiresAt = String(host.now + 3_600_000)
     rec.secret.models = []
     host.sessions.clear()
     host.resetHttp()
-    pushEmptyGoodsDefault(host)
     const updatesBefore = host.accountUpdateCalls.length
     const newSign = Buffer.from('rotated-sign-key-32-bytes-value!').toString('base64')
 
@@ -640,10 +639,10 @@ async function main() {
     assert.equal(flow.length, 3)
     const [reqOverview1, reqRefresh, reqOverview2] = flow.map(h => h.params)
     assert.equal(reqOverview1.url, OVERVIEW_URL)
-    assert.equal(reqOverview1.headers.authorization, 'Bearer oauth-access-token-initial-001')
+    assert.equal(reqOverview1.headers.authorization, 'Bearer oauth-access-token-before-refresh-001')
     assert.equal(reqRefresh.method, 'POST')
     assert.equal(reqRefresh.url, `https://api.taotoken.net/v1/codex/auth/token/refresh?deviceId=${rec.secret.deviceId}`)
-    assert.equal(reqRefresh.headers.authorization, 'Bearer oauth-access-token-initial-001')
+    assert.equal(reqRefresh.headers.authorization, 'Bearer oauth-access-token-before-refresh-001')
     assert.equal(reqRefresh.headers['x-tt-device-id'], rec.secret.deviceId)
     assert(reqRefresh.body == null)
     assert.equal(reqOverview2.headers.authorization, 'Bearer oauth-access-token-refreshed-002')
@@ -666,7 +665,6 @@ async function main() {
     rec.secret.buckets = [{ quotaCode: '1_week', usagePercent: 20 }]
     host.sessions.clear()
     host.resetHttp()
-    pushEmptyGoodsDefault(host)
     host.pushHttp({ urlMatch: 'coding_plan/overview', status: 503, body: { msg: 'temporary unavailable' } })
     const noSnap = rpc('usage.query', { account: oauthCtx.accountId })
     assert(noSnap.error && noSnap.error.code === 'usage_unavailable' && noSnap.error.status === 503)
@@ -674,7 +672,6 @@ async function main() {
     rec.secret.buckets = structuredClone(snapshot5h)
     host.sessions.clear()
     host.resetHttp()
-    pushEmptyGoodsDefault(host)
     host.pushHttp({ urlMatch: 'coding_plan/overview', body: { code: 900000, msg: '程序异常', data: null, err: 'upstream busy' } })
     const fallback = rpc('usage.query', { account: oauthCtx.accountId })
     assert(fallback.result, JSON.stringify(fallback.error || fallback))
@@ -684,7 +681,6 @@ async function main() {
     rec.needsRelogin = true
     host.sessions.clear()
     host.resetHttp()
-    pushEmptyGoodsDefault(host)
     host.pushHttp({ urlMatch: 'coding_plan/overview', status: 503, body: { msg: 'still down' } })
     const flagged = rpc('usage.query', { account: oauthCtx.accountId })
     assert(flagged.error && flagged.error.code === 'usage_unavailable' && flagged.error.status === 503)
@@ -695,33 +691,19 @@ async function main() {
     host.sessions.clear()
   })
 
-  // ===== 新增：免费 Tokens（model_detail -> goods.left/free）专项测试 =====
-
-  await test('免费 Tokens（model_detail）：OAuth Bearer 自动查询成功，展示各模型 left/free 卡片并与 5h 共存', () => {
+  await test('usage.query 不再展示免费 Tokens：即使模型详情可返回 left 也不请求、不生成卡片', () => {
     const rec = host.accounts.get(oauthCtx.accountId)
-    rec.secret.accessToken = 'oauth-access-token-refreshed-002'
-    rec.secret.tokenExpiresAt = String(host.now + 3_600_000)
-    rec.secret.models = ['deepseek-flash', 'qwen3.8-27b']
-    delete rec.secret.webToken
-    host.catalogs.set(oauthCtx.accountId, null)
+    rec.secret.models = ['deepseek-flash']
     host.sessions.clear()
     host.resetHttp()
 
-    const seenModels = []
+    let detailCalls = 0
     host.pushHttp({
       urlMatch: '/v1/goods/models/model_detail',
       repeat: true,
-      body: (req) => {
-        assert.equal(req.method, 'POST')
-        assert(req.body, 'model_detail 必须携带 JSON body')
-        const parsed = JSON.parse(Buffer.from(req.body, 'base64').toString('utf8'))
-        seenModels.push(parsed.modelName)
-        const table = {
-          'deepseek-flash': { left: 100000, free: 100000 },
-          'qwen3.8-27b': { left: 8500, free: 10000 },
-        }
-        const pair = table[parsed.modelName] || { left: 0, free: 100000 }
-        return { code: 200, msg: 'success', data: { goods: { ext: pair } } }
+      body: () => {
+        detailCalls++
+        return { code: 200, data: { goods: { ext: { left: 100000, free: 100000 } } } }
       },
     })
     host.pushHttp({
@@ -731,130 +713,14 @@ async function main() {
 
     const reply = rpc('usage.query', { account: oauthCtx.accountId })
     assert(reply.result, JSON.stringify(reply.error || reply))
-    const out = reply.result
-    assert.equal(out.unit, 'Tokens')
-    assert.equal(out.available, 100000)
-    assert.equal(out.subscription.status, 'active')
-    assert(out.subscription.note.includes('deepseek-flash 100,000/100,000'), out.subscription.note)
+    assert.equal(detailCalls, 0, 'usage.query 不得再请求 model_detail')
+    assert(!reply.result.freeTokens, '不再返回 freeTokens 字段')
+    assert(!reply.result.wallets.some(w => w.type === 'free_token_quota'), '不再生成免费 Tokens 钱包卡片')
+    assert(Math.abs(reply.result.available - 70) < 1e-9, '主余额应为 5h 剩余 70%')
+    assert.equal(reply.result.unit, '%')
 
-    const freeWallets = out.wallets.filter(w => w.type === 'free_token_quota')
-    assert.equal(freeWallets.length, 2)
-    assert.equal(freeWallets[0].displayName, 'deepseek-flash 免费 Tokens')
-    assert.equal(freeWallets[0].balance, 100000)
-    assert.equal(freeWallets[0].total, 100000)
-    assert.equal(freeWallets[1].displayName, 'qwen3.8-27b 免费 Tokens')
-    assert.equal(freeWallets[1].balance, 8500)
-    assert.equal(freeWallets[1].remainingPercent, 85)
-    assert(out.windows.some(w => w.window === '5h'), '5h 窗口卡片一并保留')
-
-    assert.deepEqual(seenModels, ['deepseek-flash', 'qwen3.8-27b'], '按候选模型逐个传 modelName（模型 id）')
-    const detailReqs = host.httpLog.filter(l => l.params.url === MODEL_DETAIL_URL)
-    assert.equal(detailReqs.length, 2, '凭据锁定后每个模型只发 1 次请求')
-    for (const d of detailReqs) {
-      const h = d.params.headers
-      assert.equal(h.authorization, 'Bearer oauth-access-token-refreshed-002')
-      assert.equal(h['x-auth-type'], 'taotoken')
-      assert.equal(h['content-type'], 'application/json')
-    }
-  })
-
-  await test('免费 Tokens：粘贴 userInfo JSON 解析 webToken 并按网页原样裸 token 头发送；left 从 goods 顶层补；5h 失败也不影响', () => {
-    const norm = rpc('account.normalize', {
-      source: { kind: 'manual', payload: {
-        apiKey: 'manual-key-for-web-token-test-456',
-        webToken: '{"token":"web-userinfo-jwt-token-xyz","refreshToken":"web-refresh-123"}',
-      } },
-    }).result
-    norm.secret.models = ['deepseek-v4-flash']
-    host.accounts.set('acc-webfree', { id: 'acc-webfree', secret: norm.secret, public: norm.public })
-    host.catalogs.set('acc-webfree', null)
+    rec.secret.models = []
     host.sessions.clear()
-    host.resetHttp()
-
-    host.pushHttp({
-      urlMatch: '/v1/goods/models/model_detail',
-      body: {
-        code: 200, msg: 'success',
-        data: { goods: { ext: '{"free":200000,"contextLen":64000}', left: 65000, free: 200000 } },
-      },
-    })
-    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 503, body: { msg: 'overview down' } })
-
-    const reply = rpc('usage.query', { account: 'acc-webfree' })
-    assert(reply.result, `5h 失败时免费 Tokens 仍应独立返回 Ok：${JSON.stringify(reply.error || reply)}`)
-    assert.equal(reply.result.available, 65000, 'left 应从 goods 顶层补齐')
-    assert.equal(reply.result.unit, 'Tokens')
-    assert.equal(reply.result.wallets.length, 1)
-    assert.equal(reply.result.wallets[0].total, 200000, 'free 从字符串 ext 解析')
-    assert.equal(reply.result.subscription.status, 'active')
-
-    const detailReq = host.httpLog.find(l => l.params.url === MODEL_DETAIL_URL).params
-    assert.equal(detailReq.headers.authorization, 'web-userinfo-jwt-token-xyz', 'webToken 应按网页拦截器原样放裸 token，不加 Bearer')
-    assert.equal(detailReq.headers['x-auth-type'], 'taotoken')
-    const body = JSON.parse(Buffer.from(detailReq.body, 'base64').toString('utf8'))
-    assert.deepEqual(body, { modelName: 'deepseek-v4-flash' })
-  })
-
-  await test('免费 Tokens：首选凭据 401 后自动换下一种格式并锁定给后续模型复用', () => {
-    const rec = host.accounts.get(oauthCtx.accountId)
-    rec.secret.accessToken = 'oauth-token-for-401-switch'
-    rec.secret.models = ['m-one', 'm-two']
-    delete rec.secret.webToken
-    host.catalogs.set(oauthCtx.accountId, null)
-    host.sessions.clear()
-    host.resetHttp()
-
-    // 1. 第一次 model_detail（Bearer 变体）返回 401（一次性脚本优先匹配）
-    host.pushHttp({ urlMatch: '/v1/goods/models/model_detail', status: 401, body: { msg: 'unauthorized' } })
-    // 2. 后续持久脚本按当前 Authorization 返回不同 left，验证确实换了凭据且锁定后不再用旧凭据
-    const authSeen = []
-    host.pushHttp({
-      urlMatch: '/v1/goods/models/model_detail',
-      repeat: true,
-      body: (req) => {
-        const auth = req.headers.authorization
-        authSeen.push(auth)
-        const m = JSON.parse(Buffer.from(req.body, 'base64').toString('utf8')).modelName
-        const left = m === 'm-one' ? 12345 : 67890
-        return { code: 200, data: { goods: { left, free: 100000 } } }
-      },
-    })
-    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 503, body: { msg: 'down' } })
-
-    const reply = rpc('usage.query', { account: oauthCtx.accountId })
-    assert(reply.result, JSON.stringify(reply.error || reply))
-    assert.equal(reply.result.freeTokens.length, 2)
-    const r0 = reply.result.freeTokens.find(x => x.modelId === 'm-one')
-    const r1 = reply.result.freeTokens.find(x => x.modelId === 'm-two')
-    assert(r0 && r1 && r0.remainingTokens === 12345 && r1.remainingTokens === 67890)
-    // 第 1 个请求是 Bearer（返回 401）；第 2 个请求必须已换成裸 token；第 3 个（m-two）直接用锁定的裸 token
-    const allAuths = host.httpLog.filter(l => l.params.url === MODEL_DETAIL_URL).map(l => l.params.headers.authorization)
-    assert.equal(allAuths.length, 3, JSON.stringify(allAuths))
-    assert.equal(allAuths[0], 'Bearer oauth-token-for-401-switch')
-    assert.equal(allAuths[1], 'oauth-token-for-401-switch')
-    assert.equal(allAuths[2], 'oauth-token-for-401-switch', '锁定成功后第二个模型不再重试旧的 Bearer 格式')
-    assert.deepEqual(authSeen, ['oauth-token-for-401-switch', 'oauth-token-for-401-switch'])
-  })
-
-  await test('免费 Tokens 兜底安全：只有模板 free 而 left=null 时绝不把模板值当余额', () => {
-    const norm = rpc('account.normalize', {
-      source: { kind: 'manual', payload: { apiKey: 'manual-apikey-without-web-token-1' } },
-    }).result
-    norm.secret.models = ['only-template-model']
-    host.accounts.set('acc-tmpl', { id: 'acc-tmpl', secret: norm.secret, public: norm.public })
-    host.catalogs.set('acc-tmpl', null)
-    host.sessions.clear()
-    host.resetHttp()
-
-    pushEmptyGoodsDefault(host) // goods: { free: 100000, left: null }
-    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 401, body: { status: '401', error: 'Unauthorized' } })
-
-    const reply = rpc('usage.query', { account: 'acc-tmpl' })
-    assert(reply.error, '没有真实 left 且无 5h 时必须走 usage_unavailable 提示，不得编造余额')
-    assert.equal(reply.error.code, 'usage_unavailable')
-    assert.equal(reply.error.status, 503)
-    assert.notEqual(reply.error.code, 'relogin_required')
-    assert(reply.error.message.includes('网页 token') || reply.error.message.includes('免费 Tokens'), reply.error.message)
   })
 
   // 恢复 acc-oauth 干净凭据供后续测试
@@ -867,7 +733,6 @@ async function main() {
     host.accounts.set('acc-manual-u', { id: 'acc-manual-u', secret: manual.secret, public: manual.public })
     host.sessions.clear()
     host.resetHttp()
-    pushEmptyGoodsDefault(host)
 
     host.pushHttp({ urlMatch: 'coding_plan/overview', status: 401, body: { status: '401', error: 'Unauthorized' } })
     const rejected = rpc('usage.query', { account: 'acc-manual-u' })

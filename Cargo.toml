@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-wasm-inscode"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "InsCode (CSDN) free quota provider for Agent2API — browser OAuth sign-in, X-Tt signed chat, model catalog and free-quota windows"

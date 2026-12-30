@@ -1,6 +1,11 @@
-//! 额度查询（对齐官方网页「模型赠送免费 Tokens」与官方桌面「5 小时套餐窗口」两套额度）。
+//! 额度查询（当前版本只展示官方 5 小时套餐窗口；网页「模型赠送免费 Tokens」已停止查询与展示）。
 //!
-//! 1. **各模型赠送免费 Tokens**（用户看到的「当前模型剩余免费 Tokens：100,000 / 100,000」）：
+//! 说明：按模型赠送的 100,000 Tokens 额度太小、且需要额外网页 token / 多次 model_detail 请求，
+//! 用户明确要求「不显示了」。因此 `usage.query` 不再请求 `model_detail`、不再生成免费 Tokens
+//! 卡片，也不再消费 `webToken`；5 小时窗口成为主余额展示。下方保留原设计记录与解析函数，
+//! 仅作为历史实现与离线解析测试，不会被运行时调用。
+//!
+//! 1. **（已停用）各模型赠送免费 Tokens**（用户看到的「当前模型剩余免费 Tokens：100,000 / 100,000」）：
 //!    - 来源接口：网页模型体验配额条 `ModelExperienceQuotaBar` 同源
 //!      **`POST https://api.taotoken.net/v1/goods/models/model_detail`**（请求体 `{"modelName": "<model_id>"}`）。
 //!      网页公开 JS 已证实：`data.goods` 经 `Jn()` 提取——先取 `goods.ext`（`left`/`free`），缺失的从
@@ -19,8 +24,8 @@
 //!
 //! 通用安全约束：
 //! - 常规查询只读、不写 `account.update`（内部 OAuth 续期由 `account::refresh_secret` 自身 CAS 更新）。
-//! - 已标 `needsRelogin` 时不返回快照 `Ok`（避免宿主清除标记）；免费 Token 实时成功与 5h 实时成功互不阻断，
-//!   任一实时成功即可返回 `Ok`，两者都有时合并展示免费 Tokens（主余额）与 5h 窗口卡片。
+//! - 已标 `needsRelogin` 时不返回快照 `Ok`（避免宿主清除标记）。
+//! - 当前只展示 5h：实时 5h 成功即返回；失败时若有 5h 快照回退快照，否则返回 `usage_unavailable`。
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 
@@ -89,6 +94,8 @@ fn missing_oauth_hint(legacy_oauth: bool) -> &'static str {
 }
 
 /// 与网页端 `Jn()` 等价：从 `data.goods` 提取免费 Tokens（优先 `goods.ext` 内 left/free，缺失从 `goods` 顶层补）。
+/// 已停止展示，仅保留给离线解析测试；`fetch_free_tokens` / `merge_free_tokens` 等同样不再接入 `usage.query`。
+#[allow(dead_code)]
 pub(crate) fn extract_goods_free_tokens(goods: &Value) -> (Option<f64>, Option<f64>, Option<i64>) {
     if !goods.is_object() { return (None, None, None); }
     let ext_owned: Value = if goods["ext"].is_object() {
@@ -123,6 +130,7 @@ fn fmt_tokens(n: f64) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn free_token_entries_to_wallets(entries: &[FreeTokenEntry]) -> (Vec<Value>, Vec<Value>) {
     let mut wallets = Vec::new();
     let mut sources = Vec::new();
@@ -178,6 +186,7 @@ pub(crate) fn free_token_entries_to_wallets(entries: &[FreeTokenEntry]) -> (Vec<
 }
 
 /// 把免费 Tokens 读数合并进 usage 结果；若 `base` 为空则从零构造免费 Tokens 结果。
+#[allow(dead_code)]
 pub(crate) fn merge_free_tokens(base: Option<Value>, secret: &Value, entries: &[FreeTokenEntry], extra_note: Option<&str>) -> Value {
     let (wallets_new, sources_new) = free_token_entries_to_wallets(entries);
     let mut result = base.unwrap_or_else(|| {
@@ -470,6 +479,7 @@ fn fetch_5h_window(secret_in: &Value, marked_relogin: bool) -> FiveHourOutcome {
 }
 
 /// 单次 `model_detail` 查询：成功（HTTP 2xx + code==200 + data.goods 对象）返回 `Ok(goods)`，供凭据变体锁定。
+#[allow(dead_code)]
 fn fetch_model_detail_goods(model_id: &str, headers: Value) -> std::result::Result<Value, (u16, String)> {
     let body = json!({ "modelName": model_id });
     let response = match http::open_timeout("POST", upstream::MODEL_DETAIL_URL, headers, Some(&body), 6_000) {
@@ -502,6 +512,7 @@ struct AuthVariant {
     headers: Value,
 }
 
+#[allow(dead_code)]
 fn base_detail_headers() -> Value {
     json!({
         "accept": "application/json",
@@ -510,6 +521,7 @@ fn base_detail_headers() -> Value {
     })
 }
 
+#[allow(dead_code)]
 fn build_auth_variants(secret: &Value) -> Vec<AuthVariant> {
     let mut out = Vec::new();
     let web = account::web_token(secret);
@@ -540,6 +552,7 @@ fn build_auth_variants(secret: &Value) -> Vec<AuthVariant> {
     out
 }
 
+#[allow(dead_code)]
 fn candidate_model_ids(params: &Value, secret: &Value) -> Vec<String> {
     let explicit = account::text(params, &["model"]);
     if !explicit.is_empty() {
@@ -568,6 +581,7 @@ fn candidate_model_ids(params: &Value, secret: &Value) -> Vec<String> {
 }
 
 /// 拉取各模型赠送免费 Tokens（只在 `left` 非空时产生剩余读数，绝不拿 `free` 模板值冒充剩余）。
+#[allow(dead_code)]
 pub(crate) fn fetch_free_tokens(
     secret: &Value,
     params: &Value,
@@ -660,78 +674,36 @@ pub fn query(params: &Value) -> Result<Value> {
         }
     }
 
-    let start_ms = sdk::now();
-    // 1. 先查网页同源免费 Tokens（只在拿到非空 left 时计入）
-    let (free_entries, free_reason) = fetch_free_tokens(
-        &secret, params, marked_relogin, start_ms.saturating_add(FREE_TOKEN_BUDGET_MS),
-    );
-
-    // 2. 再查 5 小时套餐窗口（独立逻辑，互不阻断）
+    // 只查官方 5 小时套餐窗口；按模型赠送的 100,000 Tokens 已按用户要求停止展示，
+    // 不再请求 model_detail（也避免浪费 18s 软预算和网页 token）。
     let five_outcome = fetch_5h_window(&secret, marked_relogin);
 
-    let five_base = match &five_outcome {
+    match five_outcome {
         FiveHourOutcome::Live(v) => {
-            // 若 5h 返回的是完全空的读数（available 为 null 且没有钱包）且免费 Tokens 有数据，不把空 5h 混进去盖摘要；
-            // 但 windows/wallets 为空时 merge_free_tokens 也会正常填免费卡片。
-            if v["available"].is_null() && v["wallets"].as_array().is_some_and(|a| a.is_empty()) {
-                None
+            let _ = sdk::session_put(&cache_key, v.clone(), CACHE_TTL_MS);
+            Ok(v)
+        }
+        FiveHourOutcome::Miss(overview_miss) => {
+            // 实时失败：优先回退上次登录保存的 5h 快照；已标 needsRelogin 时不返回快照 Ok。
+            let snapshot_buckets = secret.get("buckets")
+                .filter(|v| v.as_array().is_some_and(|list| !list.is_empty())).cloned();
+            let snapshot_has_5h = snapshot_buckets.as_ref().is_some_and(has_five_hour_window);
+
+            if !marked_relogin && snapshot_has_5h {
+                let note = format!("{overview_miss}；以下为上次保存的 5 小时额度快照（非实时）");
+                let result = shape(&secret, snapshot_buckets.as_ref(), Some(&note));
+                let _ = sdk::session_put(&cache_key, result.clone(), STALE_CACHE_TTL_MS);
+                return Ok(result);
+            }
+
+            let message = if marked_relogin {
+                format!("{overview_miss}；实时额度未确认成功，未改变现有账号状态标记")
             } else {
-                Some(v.clone())
-            }
+                overview_miss
+            };
+            Err(usage_unavailable(errors::truncate_utf8(&message, 900)))
         }
-        FiveHourOutcome::Miss(_) => None,
-    };
-
-    if !free_entries.is_empty() {
-        let extra_note = match &five_outcome {
-            FiveHourOutcome::Live(v) if v["available"].as_f64().is_some() => {
-                Some(format!("另附 5 小时窗口剩余 {}%", v["available"].as_f64().unwrap_or(0.0).round()))
-            }
-            _ => None,
-        };
-        let result = merge_free_tokens(five_base, &secret, &free_entries, extra_note.as_deref());
-        let _ = sdk::session_put(&cache_key, result.clone(), CACHE_TTL_MS);
-        return Ok(result);
     }
-
-    if let FiveHourOutcome::Live(mut v) = five_outcome {
-        // 5h 概览成功但 5h 桶为空且无其它钱包时，补充说明免费 Tokens 未拿到的原因，方便用户判断是否需要网页 token。
-        if v["available"].is_null() && v["wallets"].as_array().is_some_and(|a| a.is_empty()) {
-            let prev_note = v["subscription"]["note"].as_str().unwrap_or("").to_string();
-            v["subscription"]["note"] = json!(format!("{prev_note}；免费 Tokens：{}", short_reason(&free_reason)));
-        }
-        let _ = sdk::session_put(&cache_key, v.clone(), CACHE_TTL_MS);
-        return Ok(v);
-    }
-
-    // 两边都没拿到实时可用读数：回退快照或标准 usage_unavailable（绝不返回 401/relogin_required）。
-    let snapshot_buckets = secret.get("buckets")
-        .filter(|v| v.as_array().is_some_and(|list| !list.is_empty())).cloned();
-    let snapshot_has_5h = snapshot_buckets.as_ref().is_some_and(has_five_hour_window);
-    let overview_miss = match &five_outcome {
-        FiveHourOutcome::Miss(r) => r.clone(),
-        FiveHourOutcome::Live(_) => String::new(),
-    };
-
-    if !marked_relogin && snapshot_has_5h {
-        let note = format!("{overview_miss}；以下为上次保存的额度快照（非实时）。免费 Tokens：{}", short_reason(&free_reason));
-        let result = shape(&secret, snapshot_buckets.as_ref(), Some(&note));
-        let _ = sdk::session_put(&cache_key, result.clone(), STALE_CACHE_TTL_MS);
-        return Ok(result);
-    }
-
-    let mut parts = Vec::new();
-    if !overview_miss.is_empty() { parts.push(overview_miss); }
-    if !free_reason.is_empty() { parts.push(format!("免费 Tokens：{free_reason}")); }
-    let joined = if parts.is_empty() { "上游暂未返回可用额度读数".to_string() } else { parts.join("；") };
-    let joined_short = errors::truncate_utf8(&joined, 900);
-
-    let message = if marked_relogin {
-        format!("{joined_short}；实时额度未确认成功，未改变现有账号状态标记")
-    } else {
-        joined_short
-    };
-    Err(usage_unavailable(message))
 }
 
 /// `admin.action quota.sources`：静态来源返回空表，动态来源随 `usage.query` 返回。
@@ -742,6 +714,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(dead_code)]
     fn extract_goods_free_follows_web_jn_priority_rules() {
         // ext 优先，缺失从 goods 顶层补；支持字符串形式的 ext
         let goods = json!({
@@ -764,6 +737,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(dead_code)]
     fn free_tokens_merge_produces_host_readable_cards_and_summary() {
         let entries = vec![
             FreeTokenEntry { model_id: "deepseek-flash".to_string(), left: 100_000.0, free: Some(100_000.0), expire_ms: None },
@@ -786,6 +760,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(dead_code)]
     fn merge_free_tokens_keeps_existing_5h_window_cards() {
         let base5h = shape(&json!({ "plan": "Free Plan" }), Some(&json!([{ "quotaCode": "5_hour", "usagePercent": 40, "endTime": "2026-10-29 03:30:05" }])), None);
         let entries = vec![FreeTokenEntry { model_id: "deepseek-flash".to_string(), left: 90_000.0, free: Some(100_000.0), expire_ms: None }];

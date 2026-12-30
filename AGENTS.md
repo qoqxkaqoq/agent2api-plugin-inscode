@@ -103,7 +103,7 @@ node scripts/smoke-wasm.mjs dist/../target/agent2api-pack/wasm32-unknown-unknown
   - 5h 套餐额度：`GET /v1/codex/coding_plan/overview`（`Authorization: Bearer <accessToken>` + `x-inscode-tt-request-id`；无凭据 GET 实测返回 HTTP 401 证明路径真实存在）。`data` 含 `goodsName`/`planTier`/`showPlanTier`/`periodEnd`/`supportModels`/`buckets`；`buckets[]` 键 `quotaCode`/`usagePercent`/`endTime`（桶解析器 `0x14103dc0f` 精确偏移核验），代码值 `"5_hour"`/`"1_week"`/`"1_month"`。
   - 其他套餐/钱包（未作为主额度源）：`/v1/user/wallet`（`total`）、`/v1/plan/overview`（Credits 月度桶 `used`/`quotaLimit`/`remaining`）同样用 OAuth `access_token` Bearer。
   - 按 Key 模型：`GET /coding/v1/models`（登录 SUCCESS 自动装配 `0x140dfec36`）与 `GET /v1/models`（`taotoken_fetch_models` `0x140dfdf47`），纯 `Bearer apiKey` + `x-inscode-tt-request-id` 不签名；响应 `data` 数组（兼容 `models`），条目含 `id`、`context_len`、`modalities`。
-- **各模型赠送免费 Tokens（网页体验配额条同源）**：`POST https://api.taotoken.net/v1/goods/models/model_detail`（请求体 `{"modelName": "<模型 id>"}`；路由已探测存在，`GET` 返回方法受限而非 404）。
+- **（已停用）各模型赠送免费 Tokens（网页体验配额条同源）**：`POST https://api.taotoken.net/v1/goods/models/model_detail`（请求体 `{"modelName": "<模型 id>"}`；路由已探测存在，`GET` 返回方法受限而非 404）。
   - 网页 `ModelExperienceQuotaBar` 显示「当前模型剩余免费 Tokens：left / free」，数据来自 `data.goods` 经网页 `Jn()` 提取：`goods.ext` 内 `left`/`free` 优先，缺失从 `goods` 顶层补 `left`/`free`/`expireTime`（`Fl`/`Wa` 负责解析 `ext` 字符串或对象，`zn()` 消费 `left`/`free`）。
   - **认证差异**：网页 axios（非 `/v1/admin`）发 **`Authorization: <token>`（裸 token，不加 Bearer）+ `x-auth-type: taotoken`**；用户粘贴的 `{"token":...,"refreshToken":...}` 就是网页 `localStorage.userInfo` 里的 JWT 对（不同于桌面 OAuth `data.token`）。插件按 `webToken` → OAuth `accessToken`（Bearer/裸 token）→ `apiKey`（Bearer，不带 `x-auth-type`）顺序尝试，401/403 才换下一种凭据格式，首个返回合法 `data.goods` 的凭据锁定复用给本次其余模型。
   - 公开模型目录：`GET /v1/open/model/model_list`（`0x140da4f89`，**完全免鉴权**，`Accept: application/json` + `x-inscode-tt-request-id`，官方缓存 600s）；线上实测返回 `{"code":200,"data":[...]}`，字段在 `id`/`name`/`supportedModalities` 和 **`ext.contextLen` / `ext.maxTokens`**（camelCase！）与 `ext.capabilities`/`ext.tags`。
@@ -130,11 +130,10 @@ node scripts/smoke-wasm.mjs dist/../target/agent2api-pack/wasm32-unknown-unknown
   - 实时 `data.buckets` 成功返回 `shape(..., None)`（有 5h 桶时 `subscription.status: "active"`，缓存 60s）。`usage.query` 自身只读不写 `account.update`。
   - 持续失败：有 5h 快照且未标 `needsRelogin` → 回退快照 `Ok`（`status: "unknown"` + `note`/`warnings` 非实时提示，缓存 30s）；无快照或已标 `needsRelogin` → 返回 **`usage_unavailable`（HTTP 503）**（宿主内置 `NoUsageRetry` + usage notice `unqueried`；非 403 不清 `needsRelogin`）。
   - 桶解析兼容 `quotaCode|quota_code`、`usagePercent|usage_percent`、`endTime|end_time`（camelCase 为主，线上实测来自 `0x14103dc0f`）；只取 `"5_hour"`，`usagePercent` 为已用百分比；时间解析兼容无秒 `YYYY-MM-DD HH:mm`（UTC+8）；缺失百分比不编造剩余 100%。
-- **免费 Tokens 与 5h 合并展示（`v0.2.2`）**：
-  - `usage.query(params)` 先按软预算（18s）拉免费 Tokens（默认最多 4 个候选模型，`params["model"]` 指定时只查该模型；候选来自宿主 `catalog.get` 或 `secret.models`，缓存 key 按模型隔离且 ≤120 字节），再查 5h `coding_plan/overview`；任一实时成功即返回 `Ok`，都失败才走快照或 `usage_unavailable`（503）。
-  - **只在 `left` 非空时生成免费 Token 读数**（`left = 0` 是有效已用尽读数！），**绝不把 `free` 模板值填成 `balance`/`remaining`**。
-  - 免费 Token 卡片同时放 `wallets`（`displayName`、`balance`、`balanceView`）和 `quotaSources`（`id` 不能叫 `"account"`，`label` 作为标题，`remaining`/`total`/`limit`），均带 `unit: "Tokens"`；顶部主摘要设 `unit: "Tokens"`、`available = entries[0].left`（宿主前端 `accounts-domain` 的 `F()` 优先按 `available` + `unit` 显示；`quotaSources` 文案由 `It()` 格式化 `"剩 x / y Tokens"`，不要传带逗号的 `view` 以免正则失配）。
-  - `webToken` 只由 `account::normalize`（`parse_web_token_input` 支持整段 JSON、`Bearer ` 前缀或裸 JWT）或表单写入 `secret.webToken`；`account.view` 只暴露 `hasWebToken` 布尔位，绝不泄露明文。
+- **免费 Tokens 已停用（`v0.2.3` 起，不要再接回 `usage.query`）**：
+  - 用户明确要求「100,000 Tokens 太少，不显示了」；`usage.query` 现在**只查 5h `coding_plan/overview`**，5h 实时成功即返回，失败回退 5h 快照，否则 `usage_unavailable`（503）。
+  - 不得再请求 `POST /v1/goods/models/model_detail`，不得再生成 `free_token_quota` 钱包卡片或 `freeTokens` 字段，也不得消费 `webToken`。`extract_goods_free_tokens` / `merge_free_tokens` 等仅作离线解析测试保留；改这里等于逆向用户意图，勿动。
+  - `webToken` 表单字段与 `account.normalize` 解析仅保留兼容旧配置；`account.view` 仍不回明文。
 
 - `token.refresh`（`account::refresh` → `refresh_secret`）：走 `/v1/codex/auth/token/refresh?deviceId=...` CAS 写回 `accessToken`、`tokenExpiresAt`、`signKey` 等，返回长期 `apiKey` 字符串（宿主 `rpc.rs` 要求字符串返回）。只有 HTTP 401 用 `relogin_required`，无 OAuth token 用 `credential_refresh_unavailable`，其他错误 `inscode_refresh_transient`（非重登）。**绝不返回 `Ok(旧 token)` 冒充刷新成功**。
 - `token.expiring`（`account::expiring`）：仅在有 `accessToken` + `deviceId` + 可解析 `tokenExpiresAt` 时，按 `now + expiring_lead(params, 60_000) >= exp_ms` 判断（手动 API Key 账号永远 `false`，避免后台维护空转失败）。
@@ -161,7 +160,7 @@ node scripts/smoke-wasm.mjs dist/../target/agent2api-pack/wasm32-unknown-unknown
 ## 5. 提交、发布与开源流程
 
 1. 修改 `pack.json.version` 时必须同步修改 `Cargo.toml` 的 `package.version`（并更新 `Cargo.lock`）与 README 中的版本号/文件名/测试计数。注意 `upstream::USER_AGENT` 是**官方客户端 UA**（当前 `InsCode/2.4.5(atomcode/5.2.3)`），不要改成插件自身版本；若未来要跟随官方客户端升级 UA，需以新官方安装包内嵌版本为准。
-2. 发版 tag 使用 **`v{version}`**（例如 `v0.2.2`），tag 对应的仓库根目录必须存在合规的 `pack.json` 与 `wasm.json`。
+2. 发版 tag 使用 **`v{version}`**（例如 `v0.2.3`），tag 对应的仓库根目录必须存在合规的 `pack.json` 与 `wasm.json`。
 3. GitHub Actions `.github/workflows/release.yml` 会在推送 `v*` tag 时运行 `node scripts/pack.mjs` 并自动创建/更新非 Draft 的 Release、上传 `dist/agent2api-wasm-inscode-<version>-wasm32-unknown-unknown.zip` 和 `.sha256`。也可本地跑 `node scripts/pack.mjs` 后手动用 `gh release create` 上传这两个文件。
 4. Release 必须是**正式 Release（非 Draft、非 Prerelease）**，安装资产名严格为 `{pack.id}-{version}-wasm32-unknown-unknown.zip`（≤ 24 MiB，`.wasm` ≤ 16 MiB）。
 5. **私有仓库阶段**（当前状态）：
