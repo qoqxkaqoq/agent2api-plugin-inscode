@@ -29,11 +29,26 @@ const PUBLIC_CACHE_TTL_MS: i64 = 600_000; // 与官方 taotoken_catalog 缓存 6
 
 pub fn fallback_models() -> Value {
     // 未声明上下文窗口时不写 maxInputTokens，让主程序 models.dev 补全层或用户覆盖决定真实窗口。
+    // id 取官方 InsCode 客户端实际下发的 `deepseek-flash`（本机 taotoken.json enabled_models 亦为它）；
+    // 旧版本内置的 `deepseek-v4-flash` 在部分账号上会命中上游 "requires active Coding Plan quota"。
     json!([
-        { "id": "deepseek-v4-flash", "name": "DeepSeek V4 Flash",
-          "supportsToolCall": true, "supportsImages": false, "supportsVideo": false,
-          "supportsReasoning": false, "maxOutputTokens": DEFAULT_OUTPUT }
+        { "id": "deepseek-flash", "name": "DeepSeek-Flash",
+          "supportsToolCall": true, "supportsImages": true, "supportsVideo": false,
+          "supportsReasoning": true, "maxOutputTokens": DEFAULT_OUTPUT }
     ])
+}
+
+/// 历史内置模型 id 到当前官方模型 id 的别名映射。
+///
+/// 0.1.x/0.2.0 静态兜底曾使用 `deepseek-v4-flash`；官方客户端与本机
+/// `taotoken.json` 的 `enabled_models` 实际使用 `deepseek-flash`。仅在上游明确
+/// 拒绝旧 id（模型需要有效 Coding Plan）时由调用方按账号映射重试一次，
+/// 不改变账号 `supportModels` 的权威范围，也不静默篡改用户显式选择的模型。
+pub(crate) fn legacy_alias_id(requested: &str) -> Option<&'static str> {
+    match requested.trim().to_ascii_lowercase().as_str() {
+        "deepseek-v4-flash" | "deepseek-v4.1-flash" | "deepseek-v4.1-flash-1017" => Some("deepseek-flash"),
+        _ => None,
+    }
 }
 
 fn positive_i64(value: &Value) -> Option<i64> {
@@ -392,8 +407,16 @@ mod tests {
         assert_eq!(rows[1]["id"], "b");
         assert!(rows.iter().all(|r| r.get("maxInputTokens").is_none()));
         let fallback = fallback_models();
-        assert_eq!(fallback[0]["id"], "deepseek-v4-flash");
+        assert_eq!(fallback[0]["id"], "deepseek-flash");
         assert_eq!(fallback[0]["maxOutputTokens"], 8192);
         assert!(fallback[0].get("maxInputTokens").is_none());
+    }
+
+    #[test]
+    fn legacy_alias_maps_old_bundled_ids_to_official_model_only() {
+        assert_eq!(legacy_alias_id("deepseek-v4-flash"), Some("deepseek-flash"));
+        assert_eq!(legacy_alias_id("deepseek-v4.1-flash"), Some("deepseek-flash"));
+        assert_eq!(legacy_alias_id("deepseek-flash"), None);
+        assert_eq!(legacy_alias_id("qwen3-vl-8b-instruct"), None);
     }
 }

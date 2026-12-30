@@ -57,6 +57,7 @@ pub(crate) fn inspect_chunk(value: &Value) -> Result<ChunkSignals> {
 pub(crate) fn completion_to_chunk(value: &Value) -> Result<Value> {
     let choices = value["choices"].as_array()
         .ok_or_else(|| Error::http(502, "InsCode 响应缺少 choices").with_code("inscode_upstream"))?;
+
     let mut chunk = value.clone();
     chunk["object"] = json!("chat.completion.chunk");
     chunk["choices"] = Value::Array(choices.iter().map(|choice| {
@@ -130,7 +131,9 @@ impl Output {
         let value: Value = serde_json::from_slice(bytes)
             .map_err(|_| Error::http(502, "InsCode JSON 响应格式无效").with_code("inscode_upstream"))?;
         if errors::business_error(&value) {
-            return Err(errors::http_error(errors::status(&value).unwrap_or(502), &value));
+            let st = errors::status(&value).unwrap_or(502);
+            let e = errors::http_error(st, &value);
+            return Err(e);
         }
         let chunk = completion_to_chunk(&value)?;
         self.emit_event(&chunk.to_string())?;
@@ -200,26 +203,38 @@ impl Output {
     }
 }
 
-pub fn forward(mut params: Value) -> Result<()> {
-    let mut body = sdk::take_body(&mut params).unwrap_or(Value::Null);
-    // 宿主在 `conversation` 参数中下发 `session`（rpc.rs），对应官方条件发送的 `x-atomcode-session-id`。
-    let session_id = params["session"].as_str()
-        .map(|s| s.chars().filter(|c| !c.is_control()).take(128).collect::<String>())
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    drop(params);
-    if !body.is_object() { return Err(Error::http(400, "请求体必须是 JSON 对象")); }
-    let requested = body["model"].as_str().filter(|name| !name.trim().is_empty())
-        .ok_or_else(|| Error::http(400, "请求缺少模型名称"))?;
-    body["model"] = json!(models::wire_id(requested));
-    // 宿主 `conversation` 契约固定走流式并自行聚合非流式结果。
-    body["stream"] = json!(true);
-    // 不注入 stream_options：官方二进制中不存在该字段（已证实），与官方保持一致。
+/// 上游因「模型需要有效 Coding Plan」拒绝时，判断能否按账号级别名安全重试。
+///
+/// 仅当本次模型 id 是插件历史内置的旧 id（如 `deepseek-v4-flash`）、且账号自身
+/// `supportModels` 明确包含官方 id `deepseek-flash` 时才成立；用户显式选择的其它
+/// 模型不做静默替换。
+fn plan_retry_alias(model: &str, secret: &Value) -> Option<String> {
+    let alias = models::legacy_alias_id(model)?;
+    if alias == model { return None; }
+    let ids = secret["models"].as_array().map(|values| account::clean_model_ids(values)).unwrap_or_default();
+    // 账号声明了 supportModels 时必须包含别名模型；未声明（空快照）时才可回退。
+    if ids.is_empty() || ids.iter().any(|id| id == alias) {
+        Some(alias.to_string())
+    } else {
+        None
+    }
+}
 
-    let token = account::ensure()?;
+fn is_plan_required_error(error: &Error) -> bool {
+    if error.code.as_deref() != Some("inscode_model_unavailable") { return false; }
+    let lower = error.message.to_ascii_lowercase();
+    lower.contains("requires") && lower.contains("active") && lower.contains("plan")
+}
+
+/// 发送一次对话请求；返回错误时附带是否可由模型别名重试。
+fn forward_once(
+    body: &mut Value,
+    token: &str,
+    session_id: Option<&str>,
+) -> Result<()> {
     let url = upstream::CHAT_URL;
-    let bytes = serde_json::to_vec(&body).map_err(|_| Error::http(400, "InsCode 请求体无法编码"))?;
-    drop(body);
-    let mut base_headers = upstream::headers(Some(&token));
+    let bytes = serde_json::to_vec(body).map_err(|_| Error::http(400, "InsCode 请求体无法编码"))?;
+    let mut base_headers = upstream::headers(Some(token));
     base_headers["accept"] = json!("text/event-stream");
     base_headers["content-type"] = json!("application/json");
     if let Some(sid) = session_id {
@@ -244,6 +259,41 @@ pub fn forward(mut params: Value) -> Result<()> {
             Err(error)
         }
         Err(error) => Err(error),
+    }
+}
+
+pub fn forward(mut params: Value) -> Result<()> {
+    let mut body = sdk::take_body(&mut params).unwrap_or(Value::Null);
+    // 宿主在 `conversation` 参数中下发 `session`（rpc.rs），对应官方条件发送的 `x-atomcode-session-id`。
+    let session_id = params["session"].as_str()
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(128).collect::<String>())
+        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    drop(params);
+    if !body.is_object() { return Err(Error::http(400, "请求体必须是 JSON 对象")); }
+    let requested = body["model"].as_str().filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| Error::http(400, "请求缺少模型名称"))?;
+    body["model"] = json!(models::wire_id(requested));
+    // 宿主 `conversation` 契约固定走流式并自行聚合非流式结果。
+    body["stream"] = json!(true);
+    // 不注入 stream_options：官方二进制中不存在该字段（已证实），与官方保持一致。
+
+    let token = account::ensure()?;
+    let session_ref = session_id.as_deref();
+    let requested_model = body["model"].as_str().unwrap_or("").to_string();
+    let secret_for_retry = sdk::account().ok().map(|record| record["secret"].clone()).unwrap_or(Value::Null);
+    let result = forward_once(&mut body, &token, session_ref);
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // 仅「历史内置旧模型 id 被上游要求有效 Coding Plan」时按账号 supportModels 别名重试一次；
+            // 其余错误原样返回，绝不掩盖真实失败。
+            if !is_plan_required_error(&error) { return Err(error); }
+            let Some(alias) = plan_retry_alias(&requested_model, &secret_for_retry) else {
+                return Err(error);
+            };
+            body["model"] = json!(alias);
+            forward_once(&mut body, &token, session_ref)
+        }
     }
 }
 

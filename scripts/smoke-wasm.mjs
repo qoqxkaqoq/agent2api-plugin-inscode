@@ -349,7 +349,7 @@ async function main() {
     }
   }
 
-  console.log(`运行 WASM 沙箱集成测试（v0.2.1 含免费 Tokens）：${wasmPath}`)
+  console.log(`运行 WASM 沙箱集成测试（v0.2.2 含免费 Tokens / 模型可用性修复）：${wasmPath}`)
 
   await test('init / provider.info 元数据与能力声明完整', () => {
     const init = rpc('init')
@@ -1043,6 +1043,84 @@ async function main() {
     assert(!conv.error, JSON.stringify(conv.error))
     const sentBody = JSON.parse(Buffer.from(host.httpLog.at(-1).params.body, 'base64').toString('utf8'))
     assert.equal(sentBody.model, 'vendor/model-x')
+  })
+
+  await test('模型可用性：旧内置 id 命中 requires active Coding Plan 时按 supportModels 别名重试一次', () => {
+    const rec = host.accounts.get(oauthCtx.accountId)
+    const prevModels = rec.secret.models
+    const prevCatalog = host.catalogs.get(oauthCtx.accountId)
+    rec.secret.models = ['deepseek-flash']
+    host.catalogs.set(oauthCtx.accountId, null)
+    host.resetHttp()
+    try {
+      let calls = 0
+      const sse = [
+        'data: {"id":"c6","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}',
+        'data: [DONE]',
+        '',
+      ].join('\n\n') + '\n\n'
+      host.pushHttp({
+        urlMatch: CHAT_URL,
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        repeat: true,
+        body: (req) => {
+          const sent = JSON.parse(Buffer.from(req.body, 'base64').toString('utf8'))
+          calls++
+          if (sent.model === 'deepseek-v4-flash') {
+            return { code: 429, msg: 'deepseek_for_coding requires active Coding Plan quota' }
+          }
+          return { choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }
+        },
+      })
+      host.catalogs.set(oauthCtx.accountId, { models: [{ id: 'deepseek-v4-flash' }, { id: 'deepseek-flash' }], meta: { remote: true, refreshed_at: host.now } })
+      host.resetStream()
+      const conv = rpc('conversation', { account: oauthCtx.accountId, body: { model: 'deepseek-v4-flash', messages: [] } }, { streaming: true })
+      assert(!conv.error, JSON.stringify(conv.error))
+      assert.equal(calls, 2, '应只对旧 id 重试一次')
+      const sentModels = host.httpLog.filter(l => l.params.url === CHAT_URL).map(l => JSON.parse(Buffer.from(l.params.body, 'base64').toString('utf8')).model)
+      assert.deepEqual(sentModels, ['deepseek-v4-flash', 'deepseek-flash'])
+    } finally {
+      rec.secret.models = prevModels
+      host.catalogs.set(oauthCtx.accountId, prevCatalog)
+    }
+  })
+
+  await test('模型可用性：账号 supportModels 不含别名时不静默替换，原样返回模型不可用错误', () => {
+    const rec = host.accounts.get(oauthCtx.accountId)
+    const prevModels = rec.secret.models
+    const prevCatalog = host.catalogs.get(oauthCtx.accountId)
+    rec.secret.models = ['some-other-model']
+    host.catalogs.set(oauthCtx.accountId, null)
+    host.resetHttp()
+    try {
+      let calls = 0
+      host.pushHttp({
+        urlMatch: CHAT_URL,
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: () => {
+          calls++
+          return { code: 429, msg: 'deepseek_for_coding requires active Coding Plan quota' }
+        },
+      })
+      host.catalogs.set(oauthCtx.accountId, { models: [{ id: 'deepseek-v4-flash' }, { id: 'deepseek-flash' }], meta: { remote: true, refreshed_at: host.now } })
+      host.resetStream()
+      const conv = rpc('conversation', { account: oauthCtx.accountId, body: { model: 'deepseek-v4-flash', messages: [] } }, { streaming: true })
+      assert(conv.error && conv.error.status === 429 && conv.error.code === 'inscode_model_unavailable', JSON.stringify(conv.error))
+      assert(!conv.error.message.includes('等待窗口重置'), conv.error.message)
+      assert(conv.error.message.includes('deepseek_for_coding requires active Coding Plan quota'), conv.error.message)
+      assert.equal(calls, 1, '不支持别名时不得重试')
+    } finally {
+      rec.secret.models = prevModels
+      host.catalogs.set(oauthCtx.accountId, prevCatalog)
+    }
+  })
+
+  await test('模型可用性：默认模型已改为官方 deepseek-flash 且不含旧内置 id', () => {
+    const list = rpc('models.list', { account: oauthCtx.accountId }).result
+    assert(list.models.some(m => m.id === 'deepseek-flash'), JSON.stringify(list.models))
+    assert(!list.models.some(m => m.id === 'deepseek-v4-flash'), '默认目录不应再暴露旧内置 deepseek-v4-flash')
   })
 
   console.log(`\n结果：${passed} 通过，${failures} 失败。`)

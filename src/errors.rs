@@ -151,6 +151,60 @@ fn quota_code_marker(doc: &Value) -> bool {
         })
 }
 
+/// 上游文案里明确指向「额度窗口用尽 / 限流 / 等待重置」的关键词（输入已小写化）。
+///
+/// 注意不要把 `Coding Plan quota` 里的 **quota** 单词直接当成额度窗口用尽：
+/// 实测上游 `deepseek_for_coding requires active Coding Plan quota` 是「模型需要有效套餐」，
+/// 并非 5 小时窗口达到上限，误报会让用户白等窗口重置。
+fn quota_text_marker(lower: &str) -> bool {
+    // 明确说「额度不够 / 不足」的中文文案（不含「额度」二字即误伤普通 4xx 文案）。
+    if ["额度不够", "额度不足", "额度已用完", "额度已耗尽", "配额不足", "配额已用完"].iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    let zh = [
+        "上限", "限流", "频率", "过于频繁", "繁忙", "稍后再试", "已达", "用完", "耗尽",
+    ];
+    if zh.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    let en = [
+        "rate limit", "ratelimit", "rate_limit", "too many requests",
+        "usage limit", "limit reached", "resource exhausted", "resource_exhausted",
+        "capacity", "throttl", "overloaded", "quota exceeded", "quota exhausted",
+        "quota has been exceeded", "exceeded your quota", "insufficient quota",
+        "reached the limit", "reached your limit",
+    ];
+    en.iter().any(|marker| lower.contains(marker))
+}
+
+/// 上游明确在说「模型 / 套餐不可用」而非额度窗口用尽（例如模型级 Coding Plan 限制）。
+fn plan_required_marker(lower: &str) -> bool {
+    (lower.contains("requires") && lower.contains("active") && lower.contains("plan"))
+        || lower.contains("not in your plan")
+        || lower.contains("plan does not")
+        || lower.contains("no active plan")
+        || lower.contains("without an active plan")
+        || lower.contains("coding plan")
+        || (lower.contains("model") && lower.contains("not enabled"))
+        || lower.contains("model not allowed")
+        || lower.contains("model is not available")
+        || lower.contains("model not available")
+        || lower.contains("not authorized for this model")
+}
+
+/// 判断本次错误是否真的属于「额度窗口已达上限，等待重置」。
+fn quota_limited_message(status: u16, lower: &str, doc: &Value) -> bool {
+    // 上游明确说「模型需要有效套餐」时，哪怕文案里带 quota 字样、哪怕 HTTP 429，
+    // 也不是额度窗口用尽；由调用方走 model_unavailable 保留原文。
+    if plan_required_marker(lower) {
+        return false;
+    }
+    // 额度限流文案命中，或 HTTP/业务状态确为 429，才按额度窗口处理；
+    // 其余 4xx（如 400 参数错误）即使文案里出现「额度不够」也按普通拒绝处理，保持原有语义。
+    let http_429 = status == 429 || self::status(doc) == Some(429);
+    http_429 || quota_code_marker(doc) || quota_text_marker(lower)
+}
+
 pub fn classify(http_status: u16, body: &Value) -> Value {
     let doc_owned = embedded_doc(body);
     let doc = doc_owned.as_ref().unwrap_or(body);
@@ -161,6 +215,7 @@ pub fn classify(http_status: u16, body: &Value) -> Value {
         else { self::status(doc).unwrap_or(http_status) };
     let status = if (400..600).contains(&status) { status } else { 502 };
     let now_ms = sdk::now();
+    let quota_limited = quota_limited_message(status, &lower, doc);
 
     let (kind, status, text) = if content_blocked_marker(doc) {
         ("content_blocked", 403, if message.is_empty() {
@@ -174,9 +229,21 @@ pub fn classify(http_status: u16, body: &Value) -> Value {
         || lower.contains("incorrect api key") || lower.contains("provide an api key"))) {
         let detail = if message.is_empty() { String::new() } else { format!("：{message}") };
         ("token_expired", 401, format!("InsCode 登录凭证无效或已过期，请检查 API Key 或重新登录{detail}"))
-    } else if status == 429 || quota_code_marker(doc) {
+    } else if quota_limited {
         let suffix = if message.is_empty() { String::new() } else { format!("（{message}）") };
         ("quota_limited", 429, format!("InsCode 当前额度窗口已达上限{suffix}，等待窗口重置后自动恢复"))
+    } else if status == 429 {
+        // 上游用 429 表达「模型需要有效套餐」等非额度窗口语义：保留原文，不误导用户等待窗口重置。
+        let detail = if message.is_empty() {
+            "上游返回 HTTP 429，但未给出可识别的额度窗口信息".to_string()
+        } else {
+            truncate_utf8(&message, 800)
+        };
+        (
+            "model_unavailable",
+            429,
+            format!("InsCode 模型暂不可用（HTTP 429）：{detail}"),
+        )
     } else if (400..500).contains(&status) {
         let detail = if message.is_empty() { String::new() } else { format!("：{message}") };
         ("fatal", status, format!("InsCode 上游拒绝了请求（HTTP {status}）{detail}"))
@@ -201,6 +268,9 @@ pub fn http_error(status_code: u16, body: &Value) -> Error {
     let code = match kind {
         "content_blocked" => "content_filter",
         "quota_limited" => "inscode_quota_limited",
+        // 非额度类的上游 429（如模型需要有效 Coding Plan）不能借用 quota 语义，
+        // 否则宿主会按额度耗尽把模型冷却到窗口重置。
+        "model_unavailable" => "inscode_model_unavailable",
         _ if signature_marker(&lower, doc) => "inscode_sign_rejected",
         "token_expired" => "inscode_token_expired",
         _ if class["status"].as_u64().is_some_and(|s| (400..500).contains(&s)) => "inscode_request_rejected",
@@ -280,9 +350,10 @@ mod tests {
 
     #[test]
     fn string_body_text_and_plain_text_preserved_and_message_bounded() {
-        let string_json = Value::String("{\"message\":\"额度不够\"}".to_string());
+        // 普通 400 参数错误即使文案带「额度」也按 fatal 保留原文，不冒充额度窗口。
+        let string_json = Value::String("{\"message\":\"额度字段格式错误\"}".to_string());
         assert_eq!(classify(400, &string_json)["kind"], "fatal");
-        assert!(classify(400, &string_json)["message"].as_str().unwrap().contains("额度不够"));
+        assert!(classify(400, &string_json)["message"].as_str().unwrap().contains("额度字段格式错误"));
 
         let plain = Value::String("invalid_client_signature from plain text".to_string());
         assert_eq!(classify(502, &plain)["kind"], "token_expired");
@@ -299,5 +370,45 @@ mod tests {
         let class = classify(429, &json!({ "code": 500, "message": "custom" }));
         assert_eq!(class["status"], 429);
         assert_eq!(class["kind"], "quota_limited");
+    }
+
+    #[test]
+    fn plan_required_429_is_not_misreported_as_quota_window_exhausted() {
+        // 真实上游：模型级 Coding Plan 限制也返回 429，但不是「额度窗口已达上限」。
+        let body = json!({ "error": { "code": 429, "message": "deepseek_for_coding requires active Coding Plan quota" } });
+        let class = classify(429, &body);
+        assert_eq!(class["status"], 429);
+        assert_eq!(class["kind"], "model_unavailable");
+        let msg = class["message"].as_str().unwrap();
+        assert!(msg.contains("deepseek_for_coding requires active Coding Plan quota"), "{msg}");
+        assert!(!msg.contains("等待窗口重置"), "不应误导用户等待窗口重置：{msg}");
+        assert!(!msg.contains("已达上限"), "不应误报额度已达上限：{msg}");
+        let err = http_error(429, &body);
+        assert_eq!(err.code.as_deref(), Some("inscode_model_unavailable"));
+        assert_eq!(err.status, Some(429));
+
+        // 业务码包在Spring envelope 里时同样按原文保留。
+        let envelope = json!({ "code": 429, "msg": "deepseek_for_coding requires active Coding Plan quota" });
+        let class2 = classify(200, &envelope);
+        assert_eq!(class2["kind"], "model_unavailable");
+
+        // 英文无 quota 字样的套餐限制。
+        let plain = json!({ "error": { "message": "this model requires an active plan" } });
+        assert_eq!(classify(429, &plain)["kind"], "model_unavailable");
+    }
+
+    #[test]
+    fn genuine_quota_429_still_uses_quota_window_message() {
+        let body = json!({ "error": { "code": 429, "message": "5-hour limit reached, please try again later" } });
+        let class = classify(429, &body);
+        assert_eq!(class["kind"], "quota_limited");
+        assert!(class["message"].as_str().unwrap().contains("等待窗口重置"));
+
+        let Chinese = json!({ "message": "当前模型额度已达上限，请稍后再试" });
+        assert_eq!(classify(429, &Chinese)["kind"], "quota_limited");
+
+        // 上游 200 响应里夹带的额度类业务错误（无 HTTP 429）仍按额度窗口处理。
+        let embedded = json!({ "code": 500, "msg": "rate limit reached, please retry later" });
+        assert_eq!(classify(200, &embedded)["kind"], "quota_limited");
     }
 }

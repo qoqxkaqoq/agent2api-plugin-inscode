@@ -130,7 +130,7 @@ node scripts/smoke-wasm.mjs dist/../target/agent2api-pack/wasm32-unknown-unknown
   - 实时 `data.buckets` 成功返回 `shape(..., None)`（有 5h 桶时 `subscription.status: "active"`，缓存 60s）。`usage.query` 自身只读不写 `account.update`。
   - 持续失败：有 5h 快照且未标 `needsRelogin` → 回退快照 `Ok`（`status: "unknown"` + `note`/`warnings` 非实时提示，缓存 30s）；无快照或已标 `needsRelogin` → 返回 **`usage_unavailable`（HTTP 503）**（宿主内置 `NoUsageRetry` + usage notice `unqueried`；非 403 不清 `needsRelogin`）。
   - 桶解析兼容 `quotaCode|quota_code`、`usagePercent|usage_percent`、`endTime|end_time`（camelCase 为主，线上实测来自 `0x14103dc0f`）；只取 `"5_hour"`，`usagePercent` 为已用百分比；时间解析兼容无秒 `YYYY-MM-DD HH:mm`（UTC+8）；缺失百分比不编造剩余 100%。
-- **免费 Tokens 与 5h 合并展示（`v0.2.1`）**：
+- **免费 Tokens 与 5h 合并展示（`v0.2.2`）**：
   - `usage.query(params)` 先按软预算（18s）拉免费 Tokens（默认最多 4 个候选模型，`params["model"]` 指定时只查该模型；候选来自宿主 `catalog.get` 或 `secret.models`，缓存 key 按模型隔离且 ≤120 字节），再查 5h `coding_plan/overview`；任一实时成功即返回 `Ok`，都失败才走快照或 `usage_unavailable`（503）。
   - **只在 `left` 非空时生成免费 Token 读数**（`left = 0` 是有效已用尽读数！），**绝不把 `free` 模板值填成 `balance`/`remaining`**。
   - 免费 Token 卡片同时放 `wallets`（`displayName`、`balance`、`balanceView`）和 `quotaSources`（`id` 不能叫 `"account"`，`label` 作为标题，`remaining`/`total`/`limit`），均带 `unit: "Tokens"`；顶部主摘要设 `unit: "Tokens"`、`available = entries[0].left`（宿主前端 `accounts-domain` 的 `F()` 优先按 `available` + `unit` 显示；`quotaSources` 文案由 `It()` 格式化 `"剩 x / y Tokens"`，不要传带逗号的 `view` 以免正则失配）。
@@ -144,6 +144,7 @@ node scripts/smoke-wasm.mjs dist/../target/agent2api-pack/wasm32-unknown-unknown
 - `chat.rs` **首段缓冲不可删**：在出现真实文本/思考/工具调用（`meaningful`）或缓冲 >64 KiB 前不要发 `stream_head(200)`（宿主发头后会 `confirm_stream_started` 永久锁死重放）。空 `role` 帧、`usage` 尾帧、普通 `finish_reason` 都不算 `meaningful`。
 - SSE EOF 用 `decoder.push(b"\n\n")` 冲刷残留帧；已 `normal_finish && meaningful` 但未见 `[DONE]` 可补发 `[DONE]`；非 2xx 非 JSON 纯文本错误体要保留进 `http_error`，不要丢成 `null`。
 - 对话 `Accept: text/event-stream`、`Content-Type: application/json`，强制 `stream: true`（宿主契约），**绝不注入 `stream_options`**（官方二进制 0 命中该字符串）；`x-atomcode-session-id` 仅在 `params.session` 非空时发送。
+- **模型可用性修复（`v0.2.2`）**：默认兜底模型 id 必须是官方实际下发的 `deepseek-flash`（本机官方 `taotoken.json` 的 `enabled_models` 已核实）；旧内置 `deepseek-v4-flash` 在部分账号会被上游以 429 `deepseek_for_coding requires active Coding Plan quota` 拒绝。`errors.rs` 的 `plan_required_marker` 命中时**不得**按 `quota_limited` 处理（否则宿主按额度冷却 1 小时并误导用户等窗口重置），应返回 `inscode_model_unavailable` 保留原文；`chat.rs` 仅在旧内置 id 且账号 `supportModels` 明确包含别名 `deepseek-flash` 时重试一次，不静默替换用户显式选择的其它模型。
 - `models.rs`：
   - 账号 `supportModels`（`secret.models`）非空时优先限定可用 ID 集合，并用官方免鉴权公开目录 `/v1/open/model/model_list` 补 `name`、`ext.contextLen`、`ext.maxTokens`、模态与推理/视觉标志（公开目录规范化行用 `session.get`/`session.put` 缓存 600s；`models.list` 的 `cached()` 只读 session 缓存**不发网络请求**）；公开目录未收录的套餐 ID 保持无 `maxInputTokens` 的基础行。
   - 无 `supportModels` 时先拉 `/coding/v1/models` 再回落 `/v1/models`；失败/空列表返回 `refreshed: false` 保留宿主现有目录，**绝不把静态兜底伪装成 `meta.remote: true`**（宿主 `rpc.rs:1429` 与 `catalog.rs` 会校验 `meta.remote`、`count == models.len()`、`id` 非空且 ≤512、目录 JSON ≤256 KiB）。
@@ -160,7 +161,7 @@ node scripts/smoke-wasm.mjs dist/../target/agent2api-pack/wasm32-unknown-unknown
 ## 5. 提交、发布与开源流程
 
 1. 修改 `pack.json.version` 时必须同步修改 `Cargo.toml` 的 `package.version`（并更新 `Cargo.lock`）与 README 中的版本号/文件名/测试计数。注意 `upstream::USER_AGENT` 是**官方客户端 UA**（当前 `InsCode/2.4.5(atomcode/5.2.3)`），不要改成插件自身版本；若未来要跟随官方客户端升级 UA，需以新官方安装包内嵌版本为准。
-2. 发版 tag 使用 **`v{version}`**（例如 `v0.2.1`），tag 对应的仓库根目录必须存在合规的 `pack.json` 与 `wasm.json`。
+2. 发版 tag 使用 **`v{version}`**（例如 `v0.2.2`），tag 对应的仓库根目录必须存在合规的 `pack.json` 与 `wasm.json`。
 3. GitHub Actions `.github/workflows/release.yml` 会在推送 `v*` tag 时运行 `node scripts/pack.mjs` 并自动创建/更新非 Draft 的 Release、上传 `dist/agent2api-wasm-inscode-<version>-wasm32-unknown-unknown.zip` 和 `.sha256`。也可本地跑 `node scripts/pack.mjs` 后手动用 `gh release create` 上传这两个文件。
 4. Release 必须是**正式 Release（非 Draft、非 Prerelease）**，安装资产名严格为 `{pack.id}-{version}-wasm32-unknown-unknown.zip`（≤ 24 MiB，`.wasm` ≤ 16 MiB）。
 5. **私有仓库阶段**（当前状态）：
