@@ -221,7 +221,7 @@ fn plan_retry_alias(model: &str, secret: &Value) -> Option<String> {
 }
 
 fn is_plan_required_error(error: &Error) -> bool {
-    if error.code.as_deref() != Some("inscode_model_unavailable") { return false; }
+    if error.code.as_deref() != Some("account_model_unavailable") { return false; }
     let lower = error.message.to_ascii_lowercase();
     lower.contains("requires") && lower.contains("active") && lower.contains("plan")
 }

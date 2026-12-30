@@ -56,6 +56,9 @@ fn metadata() -> Value {
             class("auth", &[401], &["inscode_token_expired", "inscode_sign_rejected",
                 "inscode_sign_key_missing", "inscode_sign_key_invalid"]),
             class("quota", &[429], &["inscode_quota_limited"]),
+            // 模型级不可用（如上游 429 要求有效 Coding Plan）：宿主识别的
+            // account_model_unavailable 走模型级冷却 + 换账号，不套额度窗口冷却。
+            class("unsupported", &[], &["account_model_unavailable"]),
             class("content", &[403], &["content_filter"]),
         ],
         vec![],

@@ -1045,6 +1045,30 @@ async function main() {
     assert.equal(sentBody.model, 'vendor/model-x')
   })
 
+  await test('classify 输出只含宿主 ErrorClass 四种 kind（quota_limited/token_expired/content_blocked/fatal）', () => {
+    const cases = [
+      { status: 429, body: { error: { code: 429, message: '5-hour limit reached' } } },
+      { status: 429, body: { error: { code: 429, message: 'deepseek_for_coding requires active Coding Plan quota' } } },
+      { status: 401, body: { error: { message: 'invalid token' } } },
+      { status: 403, body: { code: 'content_filter' } },
+      { status: 400, body: { error: { message: 'bad request' } } },
+      { status: 200, body: { code: 429, msg: 'deepseek_for_coding requires active Coding Plan quota' } },
+    ]
+    const allowed = new Set(['quota_limited', 'token_expired', 'content_blocked', 'fatal'])
+    for (const c of cases) {
+      const out = rpc('classify', c).result
+      assert(allowed.has(out.kind), `非法 kind：${out.kind}（${JSON.stringify(c)}）`)
+      assert(typeof out.message === 'string' && out.message.length > 0)
+      if (out.reset_at != null) checkHostError({ message: out.message, reset_at: out.reset_at })
+    }
+    const plan = rpc('classify', { status: 429, body: { error: { code: 429, message: 'deepseek_for_coding requires active Coding Plan quota' } } }).result
+    assert.equal(plan.kind, 'fatal')
+    assert.equal(plan.status, 429)
+    assert(!plan.message.includes('等待窗口重置'))
+    const quota = rpc('classify', { status: 429, body: { error: { code: 429, message: '5-hour limit reached' } } }).result
+    assert.equal(quota.kind, 'quota_limited')
+  })
+
   await test('模型可用性：旧内置 id 命中 requires active Coding Plan 时按 supportModels 别名重试一次', () => {
     const rec = host.accounts.get(oauthCtx.accountId)
     const prevModels = rec.secret.models
@@ -1107,7 +1131,7 @@ async function main() {
       host.catalogs.set(oauthCtx.accountId, { models: [{ id: 'deepseek-v4-flash' }, { id: 'deepseek-flash' }], meta: { remote: true, refreshed_at: host.now } })
       host.resetStream()
       const conv = rpc('conversation', { account: oauthCtx.accountId, body: { model: 'deepseek-v4-flash', messages: [] } }, { streaming: true })
-      assert(conv.error && conv.error.status === 429 && conv.error.code === 'inscode_model_unavailable', JSON.stringify(conv.error))
+      assert(conv.error && conv.error.status === 429 && conv.error.code === 'account_model_unavailable', JSON.stringify(conv.error))
       assert(!conv.error.message.includes('等待窗口重置'), conv.error.message)
       assert(conv.error.message.includes('deepseek_for_coding requires active Coding Plan quota'), conv.error.message)
       assert.equal(calls, 1, '不支持别名时不得重试')

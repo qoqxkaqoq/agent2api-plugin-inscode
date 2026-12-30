@@ -195,7 +195,7 @@ fn plan_required_marker(lower: &str) -> bool {
 /// 判断本次错误是否真的属于「额度窗口已达上限，等待重置」。
 fn quota_limited_message(status: u16, lower: &str, doc: &Value) -> bool {
     // 上游明确说「模型需要有效套餐」时，哪怕文案里带 quota 字样、哪怕 HTTP 429，
-    // 也不是额度窗口用尽；由调用方走 model_unavailable 保留原文。
+    // 也不是额度窗口用尽；由调用方走 fatal + account_model_unavailable 保留原文。
     if plan_required_marker(lower) {
         return false;
     }
@@ -234,13 +234,17 @@ pub fn classify(http_status: u16, body: &Value) -> Value {
         ("quota_limited", 429, format!("InsCode 当前额度窗口已达上限{suffix}，等待窗口重置后自动恢复"))
     } else if status == 429 {
         // 上游用 429 表达「模型需要有效套餐」等非额度窗口语义：保留原文，不误导用户等待窗口重置。
+        // 注意：宿主 `protocol::ErrorClass` 只认 quota_limited / token_expired / content_blocked / fatal
+        // 四个 variant，这里必须是 fatal，否则宿主反序列化会报「错误分类无法解析」。
+        // code 单独返回宿主识别的 `account_model_unavailable`，让策略按「模型不可用」处理
+        // （模型级冷却 + 换账号，而不是额度窗口冷却 1 小时）。
         let detail = if message.is_empty() {
             "上游返回 HTTP 429，但未给出可识别的额度窗口信息".to_string()
         } else {
             truncate_utf8(&message, 800)
         };
         (
-            "model_unavailable",
+            "fatal",
             429,
             format!("InsCode 模型暂不可用（HTTP 429）：{detail}"),
         )
@@ -265,16 +269,20 @@ pub fn http_error(status_code: u16, body: &Value) -> Error {
     let doc = doc_owned.as_ref().unwrap_or(body);
     let lower = searchable_text(body, doc);
     let kind = class["kind"].as_str().unwrap_or("fatal");
-    let code = match kind {
-        "content_blocked" => "content_filter",
-        "quota_limited" => "inscode_quota_limited",
+    let code = if kind == "fatal" && class["status"].as_u64() == Some(429) && status_code != 401 && status_code != 403 {
         // 非额度类的上游 429（如模型需要有效 Coding Plan）不能借用 quota 语义，
-        // 否则宿主会按额度耗尽把模型冷却到窗口重置。
-        "model_unavailable" => "inscode_model_unavailable",
-        _ if signature_marker(&lower, doc) => "inscode_sign_rejected",
-        "token_expired" => "inscode_token_expired",
-        _ if class["status"].as_u64().is_some_and(|s| (400..500).contains(&s)) => "inscode_request_rejected",
-        _ => "inscode_upstream",
+        // 否则宿主会按额度耗尽把模型冷却到窗口重置；code 使用宿主识别的
+        // `account_model_unavailable`（模型级冷却 + 换账号），而不是窗口冷却。
+        "account_model_unavailable"
+    } else {
+        match kind {
+            "content_blocked" => "content_filter",
+            "quota_limited" => "inscode_quota_limited",
+            _ if signature_marker(&lower, doc) => "inscode_sign_rejected",
+            "token_expired" => "inscode_token_expired",
+            _ if class["status"].as_u64().is_some_and(|s| (400..500).contains(&s)) => "inscode_request_rejected",
+            _ => "inscode_upstream",
+        }
     };
     let status = class["status"].as_u64().filter(|s| (400..600).contains(s)).unwrap_or(502) as u16;
     let mut error = Error::http(status, class["message"].as_str().unwrap_or("InsCode 上游错误"))
@@ -378,23 +386,24 @@ mod tests {
         let body = json!({ "error": { "code": 429, "message": "deepseek_for_coding requires active Coding Plan quota" } });
         let class = classify(429, &body);
         assert_eq!(class["status"], 429);
-        assert_eq!(class["kind"], "model_unavailable");
+        assert_eq!(class["kind"], "fatal", "宿主 protocol::ErrorClass 只接受 quota_limited/token_expired/content_blocked/fatal");
+        assert!(matches!(class["kind"].as_str(), Some("quota_limited" | "token_expired" | "content_blocked" | "fatal")));
         let msg = class["message"].as_str().unwrap();
         assert!(msg.contains("deepseek_for_coding requires active Coding Plan quota"), "{msg}");
         assert!(!msg.contains("等待窗口重置"), "不应误导用户等待窗口重置：{msg}");
         assert!(!msg.contains("已达上限"), "不应误报额度已达上限：{msg}");
         let err = http_error(429, &body);
-        assert_eq!(err.code.as_deref(), Some("inscode_model_unavailable"));
+        assert_eq!(err.code.as_deref(), Some("account_model_unavailable"));
         assert_eq!(err.status, Some(429));
 
         // 业务码包在Spring envelope 里时同样按原文保留。
         let envelope = json!({ "code": 429, "msg": "deepseek_for_coding requires active Coding Plan quota" });
         let class2 = classify(200, &envelope);
-        assert_eq!(class2["kind"], "model_unavailable");
+        assert_eq!(class2["kind"], "fatal", "宿主 ErrorClass 只接受四种 variant");
 
         // 英文无 quota 字样的套餐限制。
         let plain = json!({ "error": { "message": "this model requires an active plan" } });
-        assert_eq!(classify(429, &plain)["kind"], "model_unavailable");
+        assert_eq!(classify(429, &plain)["kind"], "fatal");
     }
 
     #[test]

@@ -45,7 +45,7 @@
 - **模型可用性与错误分类**（`v0.2.2` 修复）：
   - 内置默认模型 id 改为官方客户端实际使用的 **`deepseek-flash`**（本机官方 `taotoken.json` 的 `enabled_models` 亦为它）；旧版静态兜底的 `deepseek-v4-flash` 在部分账号上会被上游以 HTTP 429 `deepseek_for_coding requires active Coding Plan quota` 拒绝，并不是「5 小时窗口已达上限」。
   - 旧 id 命中「模型需要有效 Coding Plan」且账号 `supportModels` 明确包含 `deepseek-flash` 时，自动按别名重试一次；不满足条件不静默替换。
-  - 非额度类的 429（如模型级 Coding Plan 限制）不再伪装成「当前额度窗口已达上限，等待窗口重置」，而是保留上游原文并返回 `inscode_model_unavailable`（避免宿主按额度冷却模型 1 小时）；真正 429 额度/限流仍返回 `inscode_quota_limited`。
+  - 非额度类的 429（如模型级 Coding Plan 限制）不再伪装成「当前额度窗口已达上限，等待窗口重置」，而是保留上游原文并kind 返回宿主允许的 `fatal`、code 返回宿主识别的 `account_model_unavailable`（避免宿主按额度冷却模型 1 小时；不要发明第五种 kind，宿主 ErrorClass 是封闭枚举）；真正 429 额度/限流仍返回 `inscode_quota_limited`。
 - **模型目录**（`catalog.accounts.v1` 按账号隔离）：
   - **套餐范围优先**：账号 `supportModels` 非空时，严格只输出套餐内模型 ID，并用官方**免鉴权公开模型目录** `GET https://api.taotoken.net/v1/open/model/model_list`（缓存 600 秒）补充 `name`、`ext.contextLen`（窗口）、`ext.maxTokens`（最大输出）、模态 `supportedModalities`、`ext.capabilities` 与 `tags`（映射 `supportsImages`/`supportsVideo`/`supportsReasoning`）；公开目录未收录的套餐模型保持无窗口声明；
   - 无 `supportModels` 快照时按 Key 拉 `GET https://api.taotoken.net/coding/v1/models`（失败回落 `GET https://api.taotoken.net/v1/models`）：GET、纯 `Bearer <apiKey>`、不签名、带 `x-inscode-tt-request-id`；兼容 `data` / `models` 数组信封与 `context_len`；
@@ -124,7 +124,7 @@ node scripts/pack.mjs
 1. `cargo test --locked`（52 个 Rust 单元测试：签名向量、错误分类、时间解析、账号身份隔离、字段映射等）；
 2. `cargo build --release --target wasm32-unknown-unknown --locked`（显式独立 `target-dir` + 解析 Cargo JSON 产物路径，不受外层目录或其他 Cargo workspace 干扰）；
 3. WASM 魔数/大小、导入模块（仅允许 `agent2api`，无 WASI）、必需导出（`memory`、`a2a_abi_version`、`a2a_alloc`、`a2a_call`、`a2a_message_limit`）检查；
-4. `scripts/smoke-wasm.mjs`：在 Node 内置 V8 WebAssembly 引擎中真实实例化 `.wasm` 跑 22 组沙箱集成测试（可用 `--skip-smoke` 跳过）；
+4. `scripts/smoke-wasm.mjs`：在 Node 内置 V8 WebAssembly 引擎中真实实例化 `.wasm` 跑 23 组沙箱集成测试（可用 `--skip-smoke` 跳过）；
 5. 严格 JSON 校验（拒绝重复键、UTF-8 BOM、超深嵌套）、收集图标与 `licenses/` 许可文本、生成确定性 Deflate 安装包；
 6. 自校验 ZIP 本地头/中央目录一致性、ASCII 安全路径、无 `ui/`、根级 `pack.json`/`wasm.json`/入口 `.wasm` 齐全。
 
