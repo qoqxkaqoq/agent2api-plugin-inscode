@@ -23,6 +23,8 @@ pub const MODELS_CODING_URL: &str = "https://api.taotoken.net/coding/v1/models";
 pub const MODELS_V1_URL: &str = "https://api.taotoken.net/v1/models";
 pub const MODEL_CATALOG_URL: &str = "https://api.taotoken.net/v1/open/model/model_list";
 pub const CODING_PLAN_OVERVIEW_URL: &str = "https://api.taotoken.net/v1/codex/coding_plan/overview";
+/// 模型详情接口：返回 `data.goods`（含按用户计算的免费 Token `left`/`free`），网页端 `ModelExperienceQuotaBar` 同源。
+pub const MODEL_DETAIL_URL: &str = "https://api.taotoken.net/v1/goods/models/model_detail";
 pub const USER_AGENT: &str = "InsCode/2.4.5(atomcode/5.2.3)";
 
 /// 由宿主安全随机数生成连字符小写 UUID v4（与官方 `0x14091f321` 一致）。

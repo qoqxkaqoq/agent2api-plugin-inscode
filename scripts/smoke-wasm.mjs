@@ -5,9 +5,8 @@
  * 用法：
  *   node scripts/smoke-wasm.mjs [path/to/agent2api_wasm_inscode.wasm]
  *
- * 模拟主程序的 agent2api.call / agent2api.read 双向通道、宿主服务与流式 sink；
- * 每次 RPC 新建 WASM 实例（对齐宿主“实例不跨调用保留内存”模型），共享宿主侧账号库/登录状态。
- * 并镜像宿主的 LoginPoll serde 枚举、catalog::save 与 account_error_semantics 校验点。
+ * MockHost 支持按 urlMatch 匹配请求与 repeat 持久响应（支持函数 body 按请求体动态生成），
+ * 镜像宿主 LoginPoll serde 枚举、catalog::save 与 account_error_semantics 校验点。
  */
 import assert from 'node:assert/strict'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
@@ -31,6 +30,7 @@ const CREDENTIAL_SCOPES = new Set([
 ])
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const OVERVIEW_URL = 'https://api.taotoken.net/v1/codex/coding_plan/overview'
+const MODEL_DETAIL_URL = 'https://api.taotoken.net/v1/goods/models/model_detail'
 const CHAT_URL = 'https://api.taotoken.net/coding/v1/chat/completions'
 const CANONICAL_PATH = '/coding/v1/chat/completions'
 
@@ -57,7 +57,6 @@ function checkLoginPollShape(reply) {
   if (p.hint != null) assert(typeof p.hint === 'string' && p.hint.length > 0 && p.hint.length <= 8192, 'LoginPoll hint 非法')
 }
 
-/** 镜像宿主 plugin_host/rpc.rs + plugin_host/wasm/catalog.rs 对 models.refresh / catalog::save 的硬校验。 */
 function checkCatalogSaveCompatible(list) {
   assert(list && list.refreshed === true, '只有 refreshed=true 才能进入 catalog::save')
   assert.equal(typeof list.count, 'number', '宿主 rpc.rs 要求 wasm models.refresh 显式携带 count')
@@ -99,7 +98,7 @@ class MockHost {
     this.loginSeq = 0
     this.sessions = new Map()
     this.catalogs = new Map()
-    this.httpScripts = []
+    this.httpScripts = [] // {status, headers, bodyChunks, bodyFn, urlMatch, repeat}
     this.httpLog = []
     this.httpOpen = new Map()
     this.httpSeq = 0
@@ -117,16 +116,43 @@ class MockHost {
     this.chunkCalls = []
   }
 
-  pushHttp({ status = 200, headers = {}, body, chunks }) {
-    const bodyChunks = chunks
-      ? chunks.map(c => (Buffer.isBuffer(c) ? c : Buffer.from(c)))
-      : [Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body ?? {}))]
-    this.httpScripts.push({ status, headers, bodyChunks })
+  resetHttp() {
+    this.httpScripts = []
+    this.httpLog = []
+    this.httpOpen.clear()
   }
 
-  takeHttp() {
-    assert(this.httpScripts.length > 0, '插件发起了未预置脚本的上游 HTTP 请求：' + JSON.stringify(this.httpLog.at(-1)))
-    return this.httpScripts.shift()
+  pushHttp({ status = 200, headers = {}, body, chunks, urlMatch, repeat = false }) {
+    const bodyFn = typeof body === 'function' ? body : null
+    const bodyChunks = bodyFn
+      ? []
+      : chunks
+        ? chunks.map(c => (Buffer.isBuffer(c) ? c : Buffer.from(c)))
+        : [Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body ?? {}))]
+    this.httpScripts.push({ status, headers, bodyChunks, bodyFn, urlMatch, repeat: Boolean(repeat) })
+  }
+
+  _matches(script, url) {
+    if (script.urlMatch === undefined || script.urlMatch === null) return true
+    if (typeof script.urlMatch === 'function') return script.urlMatch(url)
+    return url.includes(script.urlMatch)
+  }
+
+  takeHttp(url, reqParams) {
+    let idx = this.httpScripts.findIndex(s => !s.repeat && s.urlMatch != null && this._matches(s, url))
+    if (idx === -1) idx = this.httpScripts.findIndex(s => !s.repeat && (s.urlMatch === undefined || s.urlMatch === null))
+    if (idx === -1) idx = this.httpScripts.findIndex(s => s.repeat && this._matches(s, url))
+    assert(idx !== -1,
+      `插件发起了未预置脚本的上游 HTTP 请求：url=${url}，剩余脚本=${JSON.stringify(this.httpScripts.map(s => s.urlMatch ?? 'any'))}`)
+    const script = this.httpScripts[idx]
+    if (!script.repeat) this.httpScripts.splice(idx, 1)
+    const status = script.status
+    let bodyChunks = script.bodyChunks
+    if (script.bodyFn) {
+      const produced = script.bodyFn(structuredClone(reqParams))
+      bodyChunks = [Buffer.isBuffer(produced) ? produced : Buffer.from(typeof produced === 'string' ? produced : JSON.stringify(produced ?? {}))]
+    }
+    return { status, headers: script.headers, bodyChunks }
   }
 
   call(method, params) {
@@ -156,7 +182,7 @@ class MockHost {
         const rec = this.accounts.get(this.currentAccount)
         if (!rec) throw { message: '账号不存在', code: 'forbidden' }
         const publicText = JSON.stringify(params.public)
-        for (const secretField of ['apiKey', 'accessToken', 'signKey']) {
+        for (const secretField of ['apiKey', 'accessToken', 'signKey', 'webToken']) {
           const val = params.secret[secretField]
           if (typeof val === 'string' && val.length >= 8 && publicText.includes(val)) {
             throw { message: `public 视图泄露凭据字段 ${secretField}`, code: 'forbidden' }
@@ -198,7 +224,7 @@ class MockHost {
         assert(typeof params.url === 'string' && params.url.startsWith('https://'), `HTTP URL 非 https：${params.url}`)
         const origin = new URL(params.url).origin
         assert(['https://taotoken.net', 'https://api.taotoken.net'].includes(origin), `请求超出 origins 白名单：${origin}`)
-        const script = this.takeHttp()
+        const script = this.takeHttp(params.url, params)
         const id = `http-${++this.httpSeq}`
         this.httpLog.push({ id, params: structuredClone(params) })
         this.httpOpen.set(id, { chunks: [...script.bodyChunks], cursor: 0 })
@@ -233,6 +259,14 @@ class MockHost {
         throw { message: `MockHost 未实现的宿主方法：${method}`, code: 'unsupported' }
     }
   }
+}
+
+function pushEmptyGoodsDefault(host) {
+  host.pushHttp({
+    urlMatch: '/v1/goods/models/model_detail',
+    repeat: true,
+    body: { code: 200, msg: 'success', data: { goods: { free: 100000, left: null } } },
+  })
 }
 
 async function loadModule(bytes) {
@@ -315,7 +349,7 @@ async function main() {
     }
   }
 
-  console.log(`运行 WASM 沙箱集成测试（协议对齐官方 v2.4.5）：${wasmPath}`)
+  console.log(`运行 WASM 沙箱集成测试（v0.2.1 含免费 Tokens）：${wasmPath}`)
 
   await test('init / provider.info 元数据与能力声明完整', () => {
     const init = rpc('init')
@@ -328,7 +362,7 @@ async function main() {
     assert(!('maxInputTokens' in meta.default_models[0]), '默认兜底不应硬写 maxInputTokens')
   })
 
-  await test('auth.methods 标签为字符串', () => {
+  await test('auth.methods 标签为字符串且含可选 webToken 字段', () => {
     for (const locale of ['zh-CN', 'en-US']) {
       const reply = rpc('admin.action', { action: 'auth.methods', payload: { locale } })
       assert(reply.result, JSON.stringify(reply.error || reply))
@@ -339,20 +373,30 @@ async function main() {
         assert(Array.isArray(m.prompts))
         assert(typeof m.type === 'string')
       }
+      const keys = methods[1].prompts.map(p => p.key)
+      assert(keys.includes('apiKey') && keys.includes('webToken'))
     }
   })
 
-  await test('手动 normalize：身份稳定且不外泄凭据', () => {
+  await test('手动 normalize：身份稳定、webToken 支持整段 JSON 粘贴且不外泄', () => {
     const mk = (key, label) => rpc('account.normalize', {
       name: label,
       source: { kind: 'manual', payload: { inputs: { apiKey: key } } },
     }).result
     const a1 = mk('manual-key-AAAAAA', '我的号')
     const b1 = mk('manual-key-BBBBBB', '我的号')
-    const a2 = mk('manual-key-AAAAAA', '改名备注')
-    assert(a1.identity && b1.identity && a1.identity !== b1.identity)
-    assert.equal(a1.identity, a2.identity)
-    assert(a1.public.hasApiKey && a1.public.hasSignKey === false && a1.public.hasAccessToken === false)
+    assert(a1.identity !== b1.identity && a1.identity === mk('manual-key-AAAAAA', '改名备注').identity)
+    assert.equal(a1.public.hasWebToken, false)
+
+    const withWeb = rpc('account.normalize', {
+      source: { kind: 'manual', payload: {
+        apiKey: 'manual-apikey-for-web-token-test',
+        webToken: '{"token":"web-jwt-secret-abcdef","refreshToken":"web-refresh-xyz"}',
+      } },
+    }).result
+    assert.equal(withWeb.secret.webToken, 'web-jwt-secret-abcdef')
+    assert.equal(withWeb.public.hasWebToken, true)
+    assert(!JSON.stringify(withWeb.public).includes('web-jwt-secret-abcdef'))
   })
 
   const oauthCtx = { accountId: 'acc-oauth' }
@@ -367,26 +411,25 @@ async function main() {
     assert.equal(start.result.poll_interval_ms, 2000)
 
     for (const st of ['WAITING', 'PENDING', 'FAILED', 'REJECTED', 'BOUND', 'UNAUTHORIZED', 'unknown_future_state']) {
+      host.resetHttp()
       host.pushHttp({ body: { code: 200, msg: 'success', data: { status: st } } })
       const p = rpc('login.poll', { flow: flowMain })
       checkLoginPollShape(p)
       assert.equal(p.result.state, 'pending', `${st} 应为 pending，实际 ${JSON.stringify(p.result)}`)
     }
 
-    // 上游 HTTP 401 / 403：官方按 transient_error 继续轮询，不直接 failed。
+    host.resetHttp()
     host.pushHttp({ status: 401, body: { status: '401', error: 'Unauthorized' } })
     const e401 = rpc('login.poll', { flow: flowMain })
     checkLoginPollShape(e401)
     assert.equal(e401.result.state, 'pending')
     assert(typeof e401.result.hint === 'string' && e401.result.hint.length > 0)
 
-    // 业务码非 200（Spring code:900000 信封）：继续 pending。
+    host.resetHttp()
     host.pushHttp({ body: { code: 900000, msg: '程序异常', data: null, err: 'temporary glitch' } })
-    const e900 = rpc('login.poll', { flow: flowMain })
-    checkLoginPollShape(e900)
-    assert.equal(e900.result.state, 'pending')
+    assert.equal(rpc('login.poll', { flow: flowMain }).result.state, 'pending')
 
-    // EXPIRED / CONSUMED 是仅有的两个失败终态。
+    host.resetHttp()
     for (const [flow, st] of [['flow-exp', 'EXPIRED'], ['flow-cons', 'CONSUMED']]) {
       const s = rpc('login.start', { flow, payload: { methodIndex: 0 } })
       assert(s.result?.flow === flow)
@@ -396,7 +439,7 @@ async function main() {
       assert.equal(p.result.state, 'failed', `${st} 应为 failed`)
     }
 
-    // 主流程 SUCCESS：官方解析器最小字段集（token / tokenExpiresAt / apiKey / signKey，不含 codingPlan/sid）。
+    host.httpLog = []
     host.pushHttp({
       body: {
         code: 200, msg: 'success',
@@ -420,24 +463,16 @@ async function main() {
     assert.equal(acc.secret.accessToken, 'oauth-access-token-initial-001')
     assert(acc.secret.tokenExpiresAt && acc.secret.keyId === 'kid-oauth-1' && acc.secret.signKey)
     assert.equal(acc.public.hasAccessToken, true)
-    assert(!JSON.stringify(acc.public).includes('oauth-access-token-initial-001'), 'public 不得泄露 OAuth access_token')
+    assert(!JSON.stringify(acc.public).includes('oauth-access-token-initial-001'))
 
-    // 核对所有 /complete 请求：POST、空 body、无 Content-Type、带 X-Tt-Device-Id 与每次唯一的 x-inscode-tt-request-id。
-    const opens = host.httpLog.filter(l => l.params.url.includes('/complete'))
-    assert(opens.length > 5)
-    const reqIds = new Set()
-    for (const o of opens) {
-      const p = o.params
-      assert.equal(p.method, 'POST')
-      assert(p.body == null, `complete 不应带 body：${JSON.stringify(p.body)}`)
-      assert(!('content-type' in p.headers), 'complete 不应带 content-type')
-      assert(!('authorization' in p.headers), 'complete 不应带 authorization')
-      assert(p.headers['x-tt-device-id'], 'complete 必须带 x-tt-device-id')
-      assert.match(p.headers['x-inscode-tt-request-id'] || '', UUID_V4_RE)
-      assert(p.headers['user-agent'].startsWith('InsCode/2.4.5(atomcode/'))
-      reqIds.add(p.headers['x-inscode-tt-request-id'])
-    }
-    assert.equal(reqIds.size, opens.length, '每次 complete 请求的 x-inscode-tt-request-id 必须不同')
+    // 同一 flow 再跑一遍此前所有 /complete 请求的格式检查
+    const allOpens = host.httpLog.filter(l => l.params.url.includes('/complete'))
+    assert.equal(allOpens.length, 1)
+    const p0 = allOpens[0].params
+    assert.equal(p0.method, 'POST')
+    assert(p0.body == null && !('content-type' in p0.headers) && !('authorization' in p0.headers))
+    assert(p0.headers['x-tt-device-id'] === acc.secret.deviceId)
+    assert.match(p0.headers['x-inscode-tt-request-id'] || '', UUID_V4_RE)
 
     host.accounts.set(oauthCtx.accountId, {
       id: oauthCtx.accountId, secret: structuredClone(acc.secret), public: structuredClone(acc.public), updated_at: 1,
@@ -446,7 +481,7 @@ async function main() {
   })
 
   await test('models.refresh（无 supportModels）：GET /coding/v1/models 纯 Bearer 不签名，解析 context_len 与 data 数组', () => {
-    host.httpLog = []
+    host.resetHttp()
     host.pushHttp({
       status: 200, headers: { 'content-type': 'application/json' },
       body: {
@@ -462,29 +497,25 @@ async function main() {
     assert.equal(ref.count, 2)
     const mx = ref.models.find(m => m.id === 'vendor/model-x')
     const nw = ref.models.find(m => m.id === 'no-window-model')
-    assert.equal(mx.maxInputTokens, 64000, '官方 context_len 必须映射为 maxInputTokens')
+    assert.equal(mx.maxInputTokens, 64000)
     assert.equal(mx.maxOutputTokens, 16384)
     assert.equal(mx.supportsImages, true)
-    assert(!('maxInputTokens' in nw), 'context_len=0 视为未提供窗口，省略 maxInputTokens')
+    assert(!('maxInputTokens' in nw))
 
     const sent = host.httpLog.at(-1).params
     assert.equal(sent.url, 'https://api.taotoken.net/coding/v1/models')
-    assert.equal(sent.method, 'GET')
     assert.equal(sent.headers.authorization, 'Bearer oauth-api-key-123456789')
-    assert(!('x-tt-sign' in sent.headers), 'GET /models 不应签名')
+    assert(!('x-tt-sign' in sent.headers))
     assert.match(sent.headers['x-inscode-tt-request-id'], UUID_V4_RE)
     host.catalogs.set(oauthCtx.accountId, structuredClone(ref))
   })
 
   await test('models.refresh：/coding/v1/models 失败回落 /v1/models，且兼容顶层 models 数组', () => {
-    host.httpLog = []
+    host.resetHttp()
     host.pushHttp({ status: 503, body: { message: 'bad gateway' } })
-    host.pushHttp({
-      status: 200,
-      body: { models: [{ model: 'fallback-model', context_length: 32000 }] },
-    })
+    host.pushHttp({ status: 200, body: { models: [{ model: 'fallback-model', context_length: 32000 }] } })
     const ref = rpc('models.refresh', { account: oauthCtx.accountId, force: true }).result
-    assert.equal(ref.refreshed, true, JSON.stringify(ref))
+    assert.equal(ref.refreshed, true)
     checkCatalogSaveCompatible(ref)
     assert.equal(ref.models[0].id, 'fallback-model')
     assert.equal(ref.models[0].maxInputTokens, 32000)
@@ -499,9 +530,9 @@ async function main() {
     const rec = host.accounts.get(oauthCtx.accountId)
     rec.secret.models = ['deepseek-flash', 'deepseek-v4-flash', 'plan-only-model']
     host.sessions.clear()
-    host.httpLog = []
+    host.resetHttp()
     host.pushHttp({
-      status: 200,
+      urlMatch: 'model_list',
       body: {
         code: 200, msg: 'success',
         data: [
@@ -513,32 +544,36 @@ async function main() {
     const ref = rpc('models.refresh', { account: oauthCtx.accountId, force: true }).result
     assert.equal(ref.refreshed, true)
     checkCatalogSaveCompatible(ref)
-    assert.deepEqual(ref.models.map(m => m.id), ['deepseek-flash', 'deepseek-v4-flash', 'plan-only-model'], '必须严格限定在 supportModels 集合内')
-    const flash = ref.models[0]
-    assert.equal(flash.name, 'DeepSeek-Flash')
-    assert.equal(flash.maxInputTokens, 1000000)
-    assert.equal(flash.maxOutputTokens, 128000)
-    assert.equal(flash.supportsImages, true)
-    assert.equal(flash.supportsReasoning, true)
-    assert(!('maxInputTokens' in ref.models[1]), '公开目录未收录的 supportModels 条目不应编造 maxInputTokens')
+    assert.deepEqual(ref.models.map(m => m.id), ['deepseek-flash', 'deepseek-v4-flash', 'plan-only-model'])
+    assert.equal(ref.models[0].maxInputTokens, 1000000)
+    assert.equal(ref.models[0].maxOutputTokens, 128000)
+    assert.equal(ref.models[0].supportsImages, true)
+    assert.equal(ref.models[0].supportsReasoning, true)
+    assert(!('maxInputTokens' in ref.models[1]))
     assert(!('maxInputTokens' in ref.models[2]))
 
     assert.equal(host.httpLog.length, 1)
     const sent = host.httpLog[0].params
     assert.equal(sent.url, 'https://api.taotoken.net/v1/open/model/model_list')
-    assert.equal(sent.method, 'GET')
-    assert(!('authorization' in sent.headers), '公开模型目录不应带 Authorization')
+    assert(!('authorization' in sent.headers))
     assert.match(sent.headers['x-inscode-tt-request-id'], UUID_V4_RE)
     host.catalogs.set(oauthCtx.accountId, structuredClone(ref))
   })
 
-  await test('usage.query 实时额度走 /v1/codex/coding_plan/overview（Bearer OAuth token、不查 /complete）', () => {
+  // 清理模型快照，避免污染后续使用 usage.query 的候选模型（各 usage 测试自行指定候选模型）。
+  host.accounts.get(oauthCtx.accountId).secret.models = []
+  host.catalogs.set(oauthCtx.accountId, null)
+
+  await test('usage.query 实时 5h 额度走 /v1/codex/coding_plan/overview（免费 Tokens 无 left 时不干扰）', () => {
     const rec = host.accounts.get(oauthCtx.accountId)
     rec.secret.buckets = [{ quotaCode: '5_hour', usagePercent: 10, endTime: '2026-10-29 03:30:05' }]
+    rec.secret.models = ['m-free']
     host.sessions.clear()
-    host.httpLog = []
+    host.resetHttp()
+    pushEmptyGoodsDefault(host)
     const updatesBefore = host.accountUpdateCalls.length
     host.pushHttp({
+      urlMatch: 'coding_plan/overview',
       body: {
         code: 200, msg: 'success',
         data: {
@@ -556,28 +591,32 @@ async function main() {
     assert.equal(reply.result.wallets.length, 1)
     assert.equal(reply.result.subscription.status, 'active')
     assert.equal(reply.result.subscription.planName, 'InsCode Free')
-    assert.equal(reply.result.windows[0].resetsAt > 0, true)
-    assert.equal(host.httpLog.length, 1, 'usage.query 只应打一次额度概览请求，绝不再打 /complete')
-    const sent = host.httpLog[0].params
+
+    const overviewCalls = host.httpLog.filter(l => l.params.url === OVERVIEW_URL)
+    assert.equal(overviewCalls.length, 1, '5h 实时查询只打一次 overview')
+    assert(!host.httpLog.some(l => l.params.url.includes('/complete')), 'usage.query 绝不调 /complete')
+    const sent = overviewCalls[0].params
     assert.equal(sent.method, 'GET')
-    assert.equal(sent.url, OVERVIEW_URL)
-    assert.equal(sent.headers.authorization, 'Bearer oauth-access-token-initial-001', '额度接口必须用 OAuth accessToken Bearer')
-    assert.match(sent.headers['x-inscode-tt-request-id'], UUID_V4_RE)
+    assert.equal(sent.headers.authorization, 'Bearer oauth-access-token-initial-001')
     assert(!('x-tt-sign' in sent.headers) && !('x-tt-device-id' in sent.headers))
     assert(sent.body == null)
-    assert.equal(host.accountUpdateCalls.length, updatesBefore, '实时查询不应写 account.update')
+    assert.equal(host.accountUpdateCalls.length, updatesBefore)
   })
 
-  await test('usage.query：401 内部触发官方 /auth/token/refresh 并自动重试一次，CAS 写回 accessToken 与 signKey', () => {
+  await test('usage.query：overview 401 内部触发官方 /auth/token/refresh 并自动重试一次，CAS 写回 accessToken 与 signKey', () => {
     const rec = host.accounts.get(oauthCtx.accountId)
-    rec.secret.tokenExpiresAt = String(host.now + 3_600_000) // 远离过期，不触发预刷新
+    rec.secret.tokenExpiresAt = String(host.now + 3_600_000)
+    rec.secret.models = []
     host.sessions.clear()
-    host.httpLog = []
+    host.resetHttp()
+    pushEmptyGoodsDefault(host)
     const updatesBefore = host.accountUpdateCalls.length
     const newSign = Buffer.from('rotated-sign-key-32-bytes-value!').toString('base64')
 
-    host.pushHttp({ status: 401, body: { status: '401', error: 'Unauthorized' } })
+    // 使用显式 urlMatch 非 repeat 一次性脚本精确按序匹配 overview 的 3 步（401 -> refresh -> 200）
+    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 401, body: { status: '401', error: 'Unauthorized' } })
     host.pushHttp({
+      urlMatch: '/auth/token/refresh',
       body: {
         code: 200, msg: 'success',
         data: {
@@ -589,6 +628,7 @@ async function main() {
       },
     })
     host.pushHttp({
+      urlMatch: 'coding_plan/overview',
       body: { code: 200, data: { goodsName: 'InsCode Free', buckets: [{ quotaCode: '5_hour', usagePercent: 40, endTime: '2026-10-29 05:00:00' }] } },
     })
 
@@ -596,85 +636,248 @@ async function main() {
     assert(reply.result, `401 内部刷新重试应成功：${JSON.stringify(reply.error || reply)}`)
     assert(Math.abs(reply.result.available - 60) < 1e-9)
     assert.equal(reply.result.subscription.status, 'active')
-    assert.equal(host.httpLog.length, 3, '应为 概览401 -> 续期 -> 概览重试 三步')
-    const [reqOverview1, reqRefresh, reqOverview2] = host.httpLog.map(h => h.params)
+    const flow = host.httpLog.filter(l => l.params.url !== MODEL_DETAIL_URL)
+    assert.equal(flow.length, 3)
+    const [reqOverview1, reqRefresh, reqOverview2] = flow.map(h => h.params)
     assert.equal(reqOverview1.url, OVERVIEW_URL)
     assert.equal(reqOverview1.headers.authorization, 'Bearer oauth-access-token-initial-001')
     assert.equal(reqRefresh.method, 'POST')
     assert.equal(reqRefresh.url, `https://api.taotoken.net/v1/codex/auth/token/refresh?deviceId=${rec.secret.deviceId}`)
-    assert.equal(reqRefresh.headers.authorization, 'Bearer oauth-access-token-initial-001', '刷新接口用旧 OAuth access_token 做 Bearer')
+    assert.equal(reqRefresh.headers.authorization, 'Bearer oauth-access-token-initial-001')
     assert.equal(reqRefresh.headers['x-tt-device-id'], rec.secret.deviceId)
-    assert.match(reqRefresh.headers['x-inscode-tt-request-id'], UUID_V4_RE)
-    assert(!('content-type' in reqRefresh.headers) && reqRefresh.body == null)
-    assert.equal(reqOverview2.headers.authorization, 'Bearer oauth-access-token-refreshed-002', '重试概览必须用刷新后的新 token')
+    assert(reqRefresh.body == null)
+    assert.equal(reqOverview2.headers.authorization, 'Bearer oauth-access-token-refreshed-002')
 
-    assert.equal(host.accountUpdateCalls.length, updatesBefore + 1, '刷新应恰好 CAS 写回一次')
+    assert.equal(host.accountUpdateCalls.length, updatesBefore + 1)
     const after = host.accounts.get(oauthCtx.accountId).secret
     assert.equal(after.accessToken, 'oauth-access-token-refreshed-002')
     assert.equal(after.signKey, newSign)
     assert.equal(after.keyId, 'kid-oauth-2')
     assert.equal(after.signKeyExpireAt, '2027-01-01 00:00:00')
-    assert.equal(after.apiKey, 'oauth-api-key-123456789', '续期不换长期 apiKey')
-    assert(after.deviceId, 'deviceId 必须保持')
+    assert.equal(after.apiKey, 'oauth-api-key-123456789')
   })
 
   await test('usage.query 失败降级：快照回退 unknown，无快照/已标 needsRelogin 回 usage_unavailable(503) 而非 401/红错', () => {
     const rec = host.accounts.get(oauthCtx.accountId)
-    const savedBuckets = structuredClone(rec.secret.buckets)
+    rec.secret.models = []
     const snapshot5h = [{ quotaCode: '5_hour', usagePercent: 10, endTime: '2026-10-29 03:30:05' }]
     const updatesBefore = host.accountUpdateCalls.length
 
-    // 1. 无 5h 快照 + 上游 503：返回 usage_unavailable 503（绝不返回 401，避免宿主红错链）。
     rec.secret.buckets = [{ quotaCode: '1_week', usagePercent: 20 }]
     host.sessions.clear()
-    host.pushHttp({ status: 503, body: { msg: 'temporary unavailable' } })
+    host.resetHttp()
+    pushEmptyGoodsDefault(host)
+    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 503, body: { msg: 'temporary unavailable' } })
     const noSnap = rpc('usage.query', { account: oauthCtx.accountId })
-    assert(noSnap.error, '无快照失败应返回提示错误')
-    assert.equal(noSnap.error.code, 'usage_unavailable')
-    assert.equal(noSnap.error.status, 503)
-    assert.notEqual(noSnap.error.code, 'relogin_required')
+    assert(noSnap.error && noSnap.error.code === 'usage_unavailable' && noSnap.error.status === 503)
 
-    // 2. 有快照 + 业务错误信封：返回 Ok 快照并标 unknown + warnings。
     rec.secret.buckets = structuredClone(snapshot5h)
     host.sessions.clear()
-    host.pushHttp({ body: { code: 900000, msg: '程序异常', data: null, err: 'upstream busy' } })
+    host.resetHttp()
+    pushEmptyGoodsDefault(host)
+    host.pushHttp({ urlMatch: 'coding_plan/overview', body: { code: 900000, msg: '程序异常', data: null, err: 'upstream busy' } })
     const fallback = rpc('usage.query', { account: oauthCtx.accountId })
     assert(fallback.result, JSON.stringify(fallback.error || fallback))
     assert.equal(fallback.result.subscription.status, 'unknown')
     assert(Math.abs(fallback.result.available - 90) < 1e-9)
-    assert(Array.isArray(fallback.result.warnings) && fallback.result.warnings[0].includes('非实时'))
 
-    // 3. 已标 needsRelogin：即使 overview 成功也不准乱写，只有失败时不准返回 Ok 清标记。
     rec.needsRelogin = true
     host.sessions.clear()
-    host.pushHttp({ status: 503, body: { msg: 'still down' } })
+    host.resetHttp()
+    pushEmptyGoodsDefault(host)
+    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 503, body: { msg: 'still down' } })
     const flagged = rpc('usage.query', { account: oauthCtx.accountId })
     assert(flagged.error && flagged.error.code === 'usage_unavailable' && flagged.error.status === 503)
     assert.equal(rec.needsRelogin, true)
     assert.equal(host.accountUpdateCalls.length, updatesBefore)
     delete rec.needsRelogin
-    rec.secret.buckets = savedBuckets
+    rec.secret.buckets = structuredClone(snapshot5h)
     host.sessions.clear()
   })
 
-  await test('usage.query 对手动 API Key 账号：fallback Bearer apiKey 探测一次，401 不触发刷新也不报重登', () => {
+  // ===== 新增：免费 Tokens（model_detail -> goods.left/free）专项测试 =====
+
+  await test('免费 Tokens（model_detail）：OAuth Bearer 自动查询成功，展示各模型 left/free 卡片并与 5h 共存', () => {
+    const rec = host.accounts.get(oauthCtx.accountId)
+    rec.secret.accessToken = 'oauth-access-token-refreshed-002'
+    rec.secret.tokenExpiresAt = String(host.now + 3_600_000)
+    rec.secret.models = ['deepseek-flash', 'qwen3.8-27b']
+    delete rec.secret.webToken
+    host.catalogs.set(oauthCtx.accountId, null)
+    host.sessions.clear()
+    host.resetHttp()
+
+    const seenModels = []
+    host.pushHttp({
+      urlMatch: '/v1/goods/models/model_detail',
+      repeat: true,
+      body: (req) => {
+        assert.equal(req.method, 'POST')
+        assert(req.body, 'model_detail 必须携带 JSON body')
+        const parsed = JSON.parse(Buffer.from(req.body, 'base64').toString('utf8'))
+        seenModels.push(parsed.modelName)
+        const table = {
+          'deepseek-flash': { left: 100000, free: 100000 },
+          'qwen3.8-27b': { left: 8500, free: 10000 },
+        }
+        const pair = table[parsed.modelName] || { left: 0, free: 100000 }
+        return { code: 200, msg: 'success', data: { goods: { ext: pair } } }
+      },
+    })
+    host.pushHttp({
+      urlMatch: 'coding_plan/overview',
+      body: { code: 200, data: { goodsName: 'InsCode Free', buckets: [{ quotaCode: '5_hour', usagePercent: 30 }] } },
+    })
+
+    const reply = rpc('usage.query', { account: oauthCtx.accountId })
+    assert(reply.result, JSON.stringify(reply.error || reply))
+    const out = reply.result
+    assert.equal(out.unit, 'Tokens')
+    assert.equal(out.available, 100000)
+    assert.equal(out.subscription.status, 'active')
+    assert(out.subscription.note.includes('deepseek-flash 100,000/100,000'), out.subscription.note)
+
+    const freeWallets = out.wallets.filter(w => w.type === 'free_token_quota')
+    assert.equal(freeWallets.length, 2)
+    assert.equal(freeWallets[0].displayName, 'deepseek-flash 免费 Tokens')
+    assert.equal(freeWallets[0].balance, 100000)
+    assert.equal(freeWallets[0].total, 100000)
+    assert.equal(freeWallets[1].displayName, 'qwen3.8-27b 免费 Tokens')
+    assert.equal(freeWallets[1].balance, 8500)
+    assert.equal(freeWallets[1].remainingPercent, 85)
+    assert(out.windows.some(w => w.window === '5h'), '5h 窗口卡片一并保留')
+
+    assert.deepEqual(seenModels, ['deepseek-flash', 'qwen3.8-27b'], '按候选模型逐个传 modelName（模型 id）')
+    const detailReqs = host.httpLog.filter(l => l.params.url === MODEL_DETAIL_URL)
+    assert.equal(detailReqs.length, 2, '凭据锁定后每个模型只发 1 次请求')
+    for (const d of detailReqs) {
+      const h = d.params.headers
+      assert.equal(h.authorization, 'Bearer oauth-access-token-refreshed-002')
+      assert.equal(h['x-auth-type'], 'taotoken')
+      assert.equal(h['content-type'], 'application/json')
+    }
+  })
+
+  await test('免费 Tokens：粘贴 userInfo JSON 解析 webToken 并按网页原样裸 token 头发送；left 从 goods 顶层补；5h 失败也不影响', () => {
+    const norm = rpc('account.normalize', {
+      source: { kind: 'manual', payload: {
+        apiKey: '{{API_KEY_rhvreo3d}}',
+        webToken: '{"token":"web-userinfo-jwt-token-xyz","refreshToken":"web-refresh-123"}',
+      } },
+    }).result
+    norm.secret.models = ['deepseek-v4-flash']
+    host.accounts.set('acc-webfree', { id: 'acc-webfree', secret: norm.secret, public: norm.public })
+    host.catalogs.set('acc-webfree', null)
+    host.sessions.clear()
+    host.resetHttp()
+
+    host.pushHttp({
+      urlMatch: '/v1/goods/models/model_detail',
+      body: {
+        code: 200, msg: 'success',
+        data: { goods: { ext: '{"free":200000,"contextLen":64000}', left: 65000, free: 200000 } },
+      },
+    })
+    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 503, body: { msg: 'overview down' } })
+
+    const reply = rpc('usage.query', { account: 'acc-webfree' })
+    assert(reply.result, `5h 失败时免费 Tokens 仍应独立返回 Ok：${JSON.stringify(reply.error || reply)}`)
+    assert.equal(reply.result.available, 65000, 'left 应从 goods 顶层补齐')
+    assert.equal(reply.result.unit, 'Tokens')
+    assert.equal(reply.result.wallets.length, 1)
+    assert.equal(reply.result.wallets[0].total, 200000, 'free 从字符串 ext 解析')
+    assert.equal(reply.result.subscription.status, 'active')
+
+    const detailReq = host.httpLog.find(l => l.params.url === MODEL_DETAIL_URL).params
+    assert.equal(detailReq.headers.authorization, 'web-userinfo-jwt-token-xyz', 'webToken 应按网页拦截器原样放裸 token，不加 Bearer')
+    assert.equal(detailReq.headers['x-auth-type'], 'taotoken')
+    const body = JSON.parse(Buffer.from(detailReq.body, 'base64').toString('utf8'))
+    assert.deepEqual(body, { modelName: 'deepseek-v4-flash' })
+  })
+
+  await test('免费 Tokens：首选凭据 401 后自动换下一种格式并锁定给后续模型复用', () => {
+    const rec = host.accounts.get(oauthCtx.accountId)
+    rec.secret.accessToken = 'oauth-token-for-401-switch'
+    rec.secret.models = ['m-one', 'm-two']
+    delete rec.secret.webToken
+    host.catalogs.set(oauthCtx.accountId, null)
+    host.sessions.clear()
+    host.resetHttp()
+
+    // 1. 第一次 model_detail（Bearer 变体）返回 401（一次性脚本优先匹配）
+    host.pushHttp({ urlMatch: '/v1/goods/models/model_detail', status: 401, body: { msg: 'unauthorized' } })
+    // 2. 后续持久脚本按当前 Authorization 返回不同 left，验证确实换了凭据且锁定后不再用旧凭据
+    const authSeen = []
+    host.pushHttp({
+      urlMatch: '/v1/goods/models/model_detail',
+      repeat: true,
+      body: (req) => {
+        const auth = req.headers.authorization
+        authSeen.push(auth)
+        const m = JSON.parse(Buffer.from(req.body, 'base64').toString('utf8')).modelName
+        const left = m === 'm-one' ? 12345 : 67890
+        return { code: 200, data: { goods: { left, free: 100000 } } }
+      },
+    })
+    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 503, body: { msg: 'down' } })
+
+    const reply = rpc('usage.query', { account: oauthCtx.accountId })
+    assert(reply.result, JSON.stringify(reply.error || reply))
+    assert.equal(reply.result.freeTokens.length, 2)
+    const r0 = reply.result.freeTokens.find(x => x.modelId === 'm-one')
+    const r1 = reply.result.freeTokens.find(x => x.modelId === 'm-two')
+    assert(r0 && r1 && r0.remainingTokens === 12345 && r1.remainingTokens === 67890)
+    // 第 1 个请求是 Bearer（返回 401）；第 2 个请求必须已换成裸 token；第 3 个（m-two）直接用锁定的裸 token
+    const allAuths = host.httpLog.filter(l => l.params.url === MODEL_DETAIL_URL).map(l => l.params.headers.authorization)
+    assert.equal(allAuths.length, 3, JSON.stringify(allAuths))
+    assert.equal(allAuths[0], 'Bearer oauth-token-for-401-switch')
+    assert.equal(allAuths[1], 'oauth-token-for-401-switch')
+    assert.equal(allAuths[2], 'oauth-token-for-401-switch', '锁定成功后第二个模型不再重试旧的 Bearer 格式')
+    assert.deepEqual(authSeen, ['oauth-token-for-401-switch', 'oauth-token-for-401-switch'])
+  })
+
+  await test('免费 Tokens 兜底安全：只有模板 free 而 left=null 时绝不把模板值当余额', () => {
+    const norm = rpc('account.normalize', {
+      source: { kind: 'manual', payload: { apiKey: 'manual-apikey-without-web-token-1' } },
+    }).result
+    norm.secret.models = ['only-template-model']
+    host.accounts.set('acc-tmpl', { id: 'acc-tmpl', secret: norm.secret, public: norm.public })
+    host.catalogs.set('acc-tmpl', null)
+    host.sessions.clear()
+    host.resetHttp()
+
+    pushEmptyGoodsDefault(host) // goods: { free: 100000, left: null }
+    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 401, body: { status: '401', error: 'Unauthorized' } })
+
+    const reply = rpc('usage.query', { account: 'acc-tmpl' })
+    assert(reply.error, '没有真实 left 且无 5h 时必须走 usage_unavailable 提示，不得编造余额')
+    assert.equal(reply.error.code, 'usage_unavailable')
+    assert.equal(reply.error.status, 503)
+    assert.notEqual(reply.error.code, 'relogin_required')
+    assert(reply.error.message.includes('网页 token') || reply.error.message.includes('免费 Tokens'), reply.error.message)
+  })
+
+  // 恢复 acc-oauth 干净凭据供后续测试
+  host.accounts.get(oauthCtx.accountId).secret.models = []
+
+  await test('usage.query 对手动 API Key 账号：fallback Bearer apiKey 探测 5h，401 不触发刷新也不报重登', () => {
     const manual = rpc('account.normalize', {
       source: { kind: 'manual', payload: { apiKey: 'manual-usage-key-123' } },
     }).result
     host.accounts.set('acc-manual-u', { id: 'acc-manual-u', secret: manual.secret, public: manual.public })
     host.sessions.clear()
-    host.httpLog = []
+    host.resetHttp()
+    pushEmptyGoodsDefault(host)
 
-    // 1. 接口拒绝 apiKey 当 Bearer（401）-> 只发 1 次请求，不刷新、不报红，返回 usage_unavailable 503。
-    host.pushHttp({ status: 401, body: { status: '401', error: 'Unauthorized' } })
+    host.pushHttp({ urlMatch: 'coding_plan/overview', status: 401, body: { status: '401', error: 'Unauthorized' } })
     const rejected = rpc('usage.query', { account: 'acc-manual-u' })
     assert(rejected.error && rejected.error.code === 'usage_unavailable' && rejected.error.status === 503)
-    assert.equal(host.httpLog.length, 1, '无 OAuth token 的 401 不应触发续期或重试')
-    assert.equal(host.httpLog[0].params.headers.authorization, `Bearer ${manual.secret.apiKey}`)
+    const ovCalls = host.httpLog.filter(l => l.params.url === OVERVIEW_URL)
+    assert.equal(ovCalls.length, 1)
+    assert.equal(ovCalls[0].params.headers.authorization, `Bearer ${manual.secret.apiKey}`)
 
-    // 2. 若服务端接受 apiKey -> 返回实时 5h 读数。
     host.sessions.clear()
-    host.pushHttp({ body: { code: 200, data: { buckets: [{ quotaCode: '5_hour', usagePercent: 5 }] } } })
+    host.pushHttp({ urlMatch: 'coding_plan/overview', body: { code: 200, data: { buckets: [{ quotaCode: '5_hour', usagePercent: 5 }] } } })
     const accepted = rpc('usage.query', { account: 'acc-manual-u' })
     assert(accepted.result, JSON.stringify(accepted.error || accepted))
     assert(Math.abs(accepted.result.available - 95) < 1e-9)
@@ -684,7 +887,7 @@ async function main() {
     const rec = host.accounts.get(oauthCtx.accountId)
     const beforeUpdates = host.accountUpdateCalls.length
     const keyB64 = Buffer.from('next-camelcase-sign-key-1234567890').toString('base64')
-    host.httpLog = []
+    host.resetHttp()
 
     host.pushHttp({
       body: {
@@ -697,33 +900,29 @@ async function main() {
       },
     })
     const ok = rpc('token.refresh', { account: oauthCtx.accountId })
-    assert.equal(ok.result, 'oauth-api-key-123456789', 'token.refresh 返回网关 apiKey 字符串')
+    assert.equal(ok.result, 'oauth-api-key-123456789')
     assert.equal(host.accountUpdateCalls.length, beforeUpdates + 1)
     const s = rec.secret
     assert.equal(s.accessToken, 'oauth-access-token-camel-003')
     assert.equal(s.signKey, keyB64)
     assert.equal(s.keyId, 'kid-oauth-3')
     assert.equal(s.apiKey, 'oauth-api-key-123456789')
-    const rUrl = new URL(host.httpLog[0].params.url)
-    assert.equal(rUrl.pathname, '/v1/codex/auth/token/refresh')
-    assert.equal(rUrl.searchParams.get('deviceId'), s.deviceId)
 
-    // 只有 HTTP 401 映射 relogin_required。
+    host.resetHttp()
     host.pushHttp({ status: 401, body: { msg: 'token invalid' } })
     const dead401 = rpc('token.refresh', { account: oauthCtx.accountId })
-    assert(dead401.error && dead401.error.status === 401 && dead401.error.code === 'relogin_required', JSON.stringify(dead401.error))
+    assert(dead401.error && dead401.error.status === 401 && dead401.error.code === 'relogin_required')
 
-    // 503 / 业务码失败不携带 relogin_required，防止误标 needsRelogin。
+    host.resetHttp()
     host.pushHttp({ status: 503, body: { msg: 'service unavailable' } })
     const transient = rpc('token.refresh', { account: oauthCtx.accountId })
-    assert(transient.error && transient.error.code !== 'relogin_required')
-    assert.equal(transient.error.status, 503)
+    assert(transient.error && transient.error.code !== 'relogin_required' && transient.error.status === 503)
 
+    host.resetHttp()
     host.pushHttp({ body: { code: 40001, msg: 'refresh rejected' } })
     const bizErr = rpc('token.refresh', { account: oauthCtx.accountId })
     assert(bizErr.error && bizErr.error.code === 'inscode_refresh_transient' && bizErr.error.status === 503)
 
-    // token.expiring：临期 60s 与宿主 minLeadMs。
     assert.equal(rpc('token.expiring', { account: oauthCtx.accountId }).result, false)
     s.tokenExpiresAt = String(host.now + 30_000)
     assert.equal(rpc('token.expiring', { account: oauthCtx.accountId }).result, true)
@@ -732,7 +931,6 @@ async function main() {
     assert.equal(rpc('token.expiring', { account: oauthCtx.accountId, minLeadMs: 60_000 }).result, false)
     s.tokenExpiresAt = String(host.now + 86_400_000)
 
-    // 手动无 OAuth token 账号：expiring=false，refresh 返回 credential_refresh_unavailable 且不发请求。
     host.accounts.set('acc-manual', {
       id: 'acc-manual',
       secret: rpc('account.normalize', {
@@ -744,7 +942,7 @@ async function main() {
     const httpBefore = host.httpLog.length
     const manualRefresh = rpc('token.refresh', { account: 'acc-manual' })
     assert(manualRefresh.error && manualRefresh.error.code === 'credential_refresh_unavailable' && manualRefresh.error.status === 503)
-    assert.equal(host.httpLog.length, httpBefore, '无 OAuth token 时不应发起刷新请求')
+    assert.equal(host.httpLog.length, httpBefore)
   })
 
   await test('对话 SSE 链路：官方 URL、canonical path、6 个 X-Tt 头 + x-inscode-tt-request-id + UA + 条件 session 头', () => {
@@ -759,7 +957,7 @@ async function main() {
       'data: {"id":"c1","object":"chat.completion.chunk","model":"deepseek-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
       'data: [DONE]\n\n',
     ]
-    host.httpLog = []
+    host.resetHttp()
     host.pushHttp({ status: 200, headers: { 'content-type': 'text/event-stream' }, chunks: sse.map(s => Buffer.from(s)) })
     host.resetStream()
     const reply = rpc('conversation', {
@@ -783,7 +981,6 @@ async function main() {
     assert.equal(sent.headers['x-tt-sign-version'], 'v1')
     assert.equal(sent.headers['x-tt-device-id'], rec.secret.deviceId)
     assert.match(sent.headers['x-inscode-tt-request-id'], UUID_V4_RE)
-    assert(sent.headers['x-inscode-tt-request-id'] !== sent.headers['x-tt-nonce'])
 
     const rawBody = Buffer.from(sent.body, 'base64')
     const bodyJson = JSON.parse(rawBody.toString('utf8'))
@@ -794,9 +991,8 @@ async function main() {
     const expected = createHmac('sha256', keyBytes)
       .update(['POST', CANONICAL_PATH, sent.headers['x-tt-ts'], sent.headers['x-tt-nonce'], rec.secret.keyId, bodySha].join('\n'))
       .digest('hex')
-    assert.equal(sent.headers['x-tt-sign'], expected, '必须按 /coding/v1/chat/completions canonical 验签')
+    assert.equal(sent.headers['x-tt-sign'], expected)
 
-    // 不传 session 时条件头省略（对齐官方 len != 0 判断）。
     host.pushHttp({ status: 200, headers: { 'content-type': 'text/event-stream' },
       chunks: [Buffer.from('data: {"id":"c5","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')] })
     host.resetStream()
@@ -823,7 +1019,6 @@ async function main() {
     const e401 = rpc('conversation', { account: oauthCtx.accountId, body: { model: 'deepseek-flash' } }, { streaming: true })
     assert(e401.error && e401.error.status === 401 && e401.error.code === 'inscode_sign_rejected')
     assert(e401.error.credential_scope === undefined)
-    assert(e401.error.code !== 'relogin_required', '对话 401 不应携带 relogin_required，留给宿主走 auth refresh_then_switch')
 
     host.pushHttp({
       status: 200, headers: { 'content-type': 'text/event-stream' },

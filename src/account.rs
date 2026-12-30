@@ -47,6 +47,33 @@ pub fn oauth_token(secret: &Value) -> String {
     text(secret, &["accessToken", "access_token"])
 }
 
+/// 网页控制台登录 JWT（`localStorage.userInfo.token`），用于查询网页端展示的各模型赠送免费 Tokens。
+pub fn web_token(secret: &Value) -> String {
+    text(secret, &["webToken", "web_token"])
+}
+
+/// 规范化用户粘贴的网页 token：支持完整 JSON（`{"token":"...","refreshToken":...}`）、`Bearer xxx` 或裸 JWT。
+pub fn parse_web_token_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return String::new(); }
+    if trimmed.starts_with('{') {
+        if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+            let inner = text(&obj, &["token"]);
+            if !inner.is_empty() { return strip_bearer_prefix(&inner); }
+        }
+    }
+    strip_bearer_prefix(trimmed)
+}
+
+fn strip_bearer_prefix(s: &str) -> String {
+    let t = s.trim();
+    if t.len() > 7 && t[..7].eq_ignore_ascii_case("bearer ") {
+        t[7..].trim().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
 /// 稳定账号身份：优先已存 `accountIdentity` / 用户 ID / 用户名，否则用 API Key 的 SHA-256；绝不用昵称或备注名。
 pub fn identity(secret: &Value) -> String {
     let saved = text(secret, &["accountIdentity"]);
@@ -72,6 +99,7 @@ pub fn view(secret: &Value) -> Value {
         "hasApiKey": !key.is_empty(),
         "hasSignKey": !sign_key.is_empty(),
         "hasAccessToken": !oauth_token(secret).is_empty(),
+        "hasWebToken": !web_token(secret).is_empty(),
         "plan": text(secret, &["plan", "planTier"])
     });
     if !username.is_empty() { result["username"] = json!(username); }
@@ -221,6 +249,10 @@ pub fn normalize(params: &Value) -> Result<Value> {
     if !oauth.is_empty() { secret["accessToken"] = json!(oauth); }
     let oauth_exp = scalar_field(&payload, &["tokenExpiresAt", "token_expires_at"]);
     if !oauth_exp.is_empty() { secret["tokenExpiresAt"] = json!(oauth_exp); }
+
+    let raw_web = text(&payload, &["webToken", "web_token", "token"]);
+    let web_token_value = parse_web_token_input(&raw_web);
+    if !web_token_value.is_empty() { secret["webToken"] = json!(web_token_value); }
 
     merge_sign_key(&mut secret, &payload);
     let nickname = text(&payload, &["nickname"]);
@@ -487,6 +519,21 @@ mod tests {
         assert!(is_expiring_at(&json!({
             "accessToken": "tok", "deviceId": "d", "tokenExpiresAt": (now + 30_000) / 1000
         }), now, 60_000));
+    }
+
+    #[test]
+    fn web_token_input_accepts_json_bearer_and_raw_and_never_leaks_in_view() {
+        assert_eq!(parse_web_token_input("{\"token\":\"eyJabc.def\",\"refreshToken\":\"r\"}"), "eyJabc.def");
+        assert_eq!(parse_web_token_input("Bearer eyJabc.def"), "eyJabc.def");
+        assert_eq!(parse_web_token_input("  eyJraw  "), "eyJraw");
+        assert_eq!(parse_web_token_input("   "), "");
+
+        let out = normalize(&json!({ "source": { "kind": "manual", "payload": {
+            "apiKey": "k-123456789", "webToken": "{\"token\":\"secret-web-jwt-xyz\",\"refreshToken\":\"r\"}"
+        } } })).unwrap();
+        assert_eq!(out["secret"]["webToken"], "secret-web-jwt-xyz");
+        assert_eq!(out["public"]["hasWebToken"], true);
+        assert!(!out["public"].to_string().contains("secret-web-jwt-xyz"));
     }
 
     #[test]

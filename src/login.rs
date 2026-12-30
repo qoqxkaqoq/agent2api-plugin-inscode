@@ -44,8 +44,9 @@ pub fn methods() -> Value {
             { "key": "apiKey", "type": "text", "label": "API Key", "secret": true },
             { "key": "keyId", "type": "text", "label": "签名 Key ID（keyId，可选）", "optional": true },
             { "key": "signKey", "type": "text", "label": "签名密钥（signKey，base64，可选）", "secret": true, "optional": true },
-            { "key": "deviceId", "type": "text", "label": "设备 ID（deviceId，可选）", "optional": true }
-          ], "instructions": "粘贴 API Key（字段名 apiKey）即可添加账号；对话需要同时补齐签名密钥字段 keyId 与 signKey（base64）。手动 Key 无 OAuth access_token，不能通过官方续期接口自动续签或查询需要 OAuth 令牌的额度。" }
+            { "key": "deviceId", "type": "text", "label": "设备 ID（deviceId，可选）", "optional": true },
+            { "key": "webToken", "type": "text", "label": "网页 token（查模型赠送免费 Tokens，可选）", "secret": true, "optional": true }
+          ], "instructions": "粘贴 API Key（apiKey）即可添加账号；对话需同时填 keyId 与 signKey（base64）。想看「当前模型剩余免费 Tokens」赠送额度时，可选填网页 token：粘贴 taotoken.net 网页 localStorage 的 userInfo.token 或完整 {\"token\":...,\"refreshToken\":...} JSON 均可。手动 Key 不自动续签。" }
     ] })
 }
 

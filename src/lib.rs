@@ -84,7 +84,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "login.cancel" => login::cancel(),
         "models.list" => models::cached(),
         "models.refresh" => models::refresh(&params),
-        "usage.query" => usage::query(),
+        "usage.query" => usage::query(&params),
         "conversation" => { chat::forward(params)?; Ok(Value::Null) }
         "classify" => Ok(errors::classify(
             params["status"].as_u64().unwrap_or(502) as u16,
