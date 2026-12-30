@@ -5,7 +5,7 @@
 ## 1. 项目是什么
 
 - **名称**：`agent2api-plugin-inscode`（包 ID `agent2api-wasm-inscode`，提供商 ID `inscode`）。
-- **目标仓库**：`https://github.com/qoqxkaqoq/agent2api-plugin-inscode`（初期私有，后续开源）。
+- **目标仓库**：`https://github.com/qoqxkaqoq/agent2api-plugin-inscode`（公开仓库，已添加 `agent2api-plugin` Topic）。
 - **类型**：Agent2API 第三方独立 **WebAssembly 提供商插件**（`wasm32-unknown-unknown`，无 WASI，`protocol: 1`、`abi: 1`）。
 - **上游**：CSDN InsCode 免费额度背后的 taotoken 网关（生产 API 根 `https://api.taotoken.net`）。**自 `v0.2.0` 起协议以对官方 InsCode 桌面客户端 `v2.4.5`（`InsCode.exe`，Authenticode 签名 `Shenzhen InsCode Co., Ltd.` 有效）纯静态反汇编与内嵌前端明文源码的交叉核验为准**，并参考 `magpie-inscode`（MIT）与 `inscode2api`；SDK 与工程结构参考 `ProvidersPlugin/Agent2Providers`（`AGPL-3.0-only`）。
 - **许可**：本仓库整体为 **AGPL-3.0-only**。不得改回 MIT，不得删除根 `LICENSE`、`NOTICE.md` 与 `licenses/` 下的 AGPL / 上游 MIT 声明。
@@ -164,11 +164,9 @@ node scripts/smoke-wasm.mjs dist/../target/agent2api-pack/wasm32-unknown-unknown
 2. 发版 tag 使用 **`v{version}`**（例如 `v0.2.3`），tag 对应的仓库根目录必须存在合规的 `pack.json` 与 `wasm.json`。
 3. GitHub Actions `.github/workflows/release.yml` 会在推送 `v*` tag 时运行 `node scripts/pack.mjs` 并自动创建/更新非 Draft 的 Release、上传 `dist/agent2api-wasm-inscode-<version>-wasm32-unknown-unknown.zip` 和 `.sha256`。也可本地跑 `node scripts/pack.mjs` 后手动用 `gh release create` 上传这两个文件。
 4. Release 必须是**正式 Release（非 Draft、非 Prerelease）**，安装资产名严格为 `{pack.id}-{version}-wasm32-unknown-unknown.zip`（≤ 24 MiB，`.wasm` ≤ 16 MiB）。
-5. **私有仓库阶段**（当前状态）：
-   - 只用于保存源码、备份与协作；用户安装走本地文件导入（用本地构建出的安装 zip）。
-   - **不要**给私有仓库打 `agent2api-plugin` Topic 或宣称可被社区收录；客户端也无法对私有仓库做匿名 `owner/repo` 仓库直装（公开 Releases API 对私有仓库不可见）。
-6. **后续开源（改为 Public）时**：
-   - 确认仓库公开且未归档、`pack.json` 中 `homepage` 指向真实仓库 URL、`id`/`inscode` 不与社区已有条目冲突（发布前可再核对 `https://cdn.agent2api.dev/agent2api/feeds/plugins/community-plugins.json`）。
+5. **公开仓库阶段（当前状态）**：
+   - 仓库为 Public 且未归档，`pack.json.homepage` 指向真实仓库 URL；用户可用 `owner/repo` 仓库直装，也可从 Release 下载安装 zip。
+   - 已添加 GitHub Topic **`agent2api-plugin`**，参与 `#agent2api-plugin` 社区自动收录（文档：https://agent2api.dev/docs?section=plugins&page=plugin-publish ），等待官网后台巡检。
+   - 发布前核对 `id`/`inscode` 不与社区已有条目冲突：`https://cdn.agent2api.dev/agent2api/feeds/plugins/community-plugins.json`（2026-12-30 核对 42 项无冲突）。
    - 确保最新正式 Release 带有规范命名的安装 zip（不要只依赖 GitHub 自动生成的 Source code zip）。
-   - 若希望参与 `#agent2api-plugin` 社区自动收录，再添加 Topic **`agent2api-plugin`**，等待官网后台巡检（文档：https://agent2api.dev/docs?section=plugins&page=plugin-publish ）。
    - **切勿发版后重新打包覆盖同名已发布 Release 附件**：客户端社区目录强校验 `asset.sha256`，覆盖会导致摘要漂移拒绝安装；要改内容请升版本号发新 Release。

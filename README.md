@@ -96,7 +96,7 @@
 
 ### 从 GitHub 仓库安装 / 社区收录（发布者操作）
 
-本插件的目标仓库为 **https://github.com/qoqxkaqoq/agent2api-plugin-inscode**。当前按用户要求先设为**私有仓库**，私有阶段请使用本地安装包通过「从文件安装」导入（客户端对私有仓库无法走匿名 Releases API 做仓库直装，社区自动收录也要求公开仓库）；后续改为 Public 后，下方流程即可直接生效。
+本插件的目标仓库为 **https://github.com/qoqxkaqoq/agent2api-plugin-inscode**，现为**公开仓库**，并已向社区自动收录流程添加 GitHub Topic **`agent2api-plugin`**。用户可以直接在软件内输入 `qoqxkaqoq/agent2api-plugin-inscode` 或仓库链接走「GitHub 仓库直装」（主程序读取最新正式 Release 的 `*-wasm32-unknown-unknown.zip`），也可以从 Release 下载后走「从文件安装」。
 
 主程序从 GitHub 仓库直装时**只读 Release 里的 `*-wasm32-unknown-unknown.zip` 资产**，不会下载源码 zip 兜底。发布时请：
 
@@ -106,7 +106,7 @@
 4. 创建**正式 Release**（非 Draft、非 Prerelease，tag `v0.2.3`），上传资产：
    - `agent2api-wasm-inscode-0.2.3-wasm32-unknown-unknown.zip`
    - `agent2api-wasm-inscode-0.2.3-wasm32-unknown-unknown.zip.sha256`（建议附带）
-5. 若希望参与社区自动收录，再给仓库添加 GitHub Topic **`agent2api-plugin`**，并确保 `id` 不与其他已收录插件冲突。
+5. 仓库已添加 GitHub Topic **`agent2api-plugin`** 并参与 `#agent2api-plugin` 社区自动收录；`id`（`agent2api-wasm-inscode`）已核对不与社区已有条目冲突（2026-12-30 核对 community-plugins.json 42 项无冲突）。
 6. 本仓库附带了 `.github/workflows/release.yml`：推送 `v<version>` 标签（如 `git tag v0.2.3 && git push origin v0.2.3`）即会自动跑全部测试和沙箱冒烟测试，构建并上传规范命名的安装包与 `.sha256` 到对应 Release。
 
 > **发版后不要重新打包覆盖同名 Release 资产**：客户端社区目录会强校验 `asset.sha256`，替换字节会导致摘要漂移而拒绝安装。
