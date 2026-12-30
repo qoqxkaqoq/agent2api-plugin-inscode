@@ -761,7 +761,7 @@ async function main() {
   await test('免费 Tokens：粘贴 userInfo JSON 解析 webToken 并按网页原样裸 token 头发送；left 从 goods 顶层补；5h 失败也不影响', () => {
     const norm = rpc('account.normalize', {
       source: { kind: 'manual', payload: {
-        apiKey: '{{API_KEY_rhvreo3d}}',
+        apiKey: 'manual-key-for-web-token-test-456',
         webToken: '{"token":"web-userinfo-jwt-token-xyz","refreshToken":"web-refresh-123"}',
       } },
     }).result
