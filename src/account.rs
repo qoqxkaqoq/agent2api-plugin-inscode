@@ -1,18 +1,20 @@
-//! 账号凭据（secret）的打包、视图、身份与刷新。
+//! 账号凭据（secret）的打包、视图、身份与官方 OAuth 续期。
 //!
 //! secret 字段（OAuth 会话与手动表单归一后）：
-//! - `apiKey`：网关 Bearer Key；
-//! - `keyId` / `signKey`：`X-Tt` 签名密钥对（`signKey` 为 base64 字符串）；
-//! - `signKeyExpireAt`：签名密钥过期时间（字符串或数字文本）；
-//! - `deviceId`：发起 OAuth 会话时使用的设备 id（登录后必须持久化复用）；
-//! - `sid`：登录会话 id（优先取响应 `data.sid`，缺省回落本次请求的 `sid`）；
+//! - `apiKey`：长期网关 Bearer Key（官方 `taotoken.json` 的 `free.api_key`；`/complete` 的 `data.apiKey`）；
+//! - `keyId` / `signKey` / `signKeyExpireAt`：`X-Tt` 签名密钥对，由官方 `/v1/codex/auth/token/refresh` 轮换；
+//! - `accessToken` / `tokenExpiresAt`：OAuth 登录态令牌，来自 `/complete` 的 `data.token` / `data.tokenExpiresAt`
+//!   （官方解析器 `0x141011842` 读取的精确键名），续期响应读取 `data.access_token|accessToken` 与
+//!   `data.token_expires_at|tokenExpiresAt`（`0x141010cea`）；
+//! - `deviceId`：设备标识 UUID，用于 `/complete` query+header、签名 `X-Tt-Device-Id` 与刷新 `deviceId`；
+//! - `sid`：登录认领会话 id（仅留档；官方登录 SUCCESS 后**永不**再用它调 `/complete`，本插件同样不再使用）；
 //! - `userId` / `username` / `nickname` / `plan` / `planTier` / `periodStart` / `periodEnd`：账号资料；
-//! - `models` / `buckets`：登录/回读快照里的 `supportModels` 与 `buckets`。
+//! - `models` / `buckets`：登录快照兜底（实时额度走 `/v1/codex/coding_plan/overview`）。
 
-use agent2api_wasm_sdk::{self as sdk, json, AccountLock, Error, Result, Value};
+use agent2api_wasm_sdk::{self as sdk, http, json, AccountLock, Error, Result, Value};
 use sha2::{Digest, Sha256};
 
-use super::login;
+use super::{errors, time, upstream};
 
 pub fn text(value: &Value, keys: &[&str]) -> String {
     keys.iter().find_map(|key| value[*key].as_str().map(str::trim).filter(|text| !text.is_empty()))
@@ -40,7 +42,12 @@ pub fn access(secret: &Value) -> Result<String> {
     } else { Ok(key) }
 }
 
-/// 稳定账号身份：优先用户 ID / 用户名，否则用 API Key 的 SHA-256；绝不使用昵称或备注名。
+/// OAuth 会话 access_token（官方 `auth.json` 的 `access_token` 来源）。
+pub fn oauth_token(secret: &Value) -> String {
+    text(secret, &["accessToken", "access_token"])
+}
+
+/// 稳定账号身份：优先已存 `accountIdentity` / 用户 ID / 用户名，否则用 API Key 的 SHA-256；绝不用昵称或备注名。
 pub fn identity(secret: &Value) -> String {
     let saved = text(secret, &["accountIdentity"]);
     if !saved.is_empty() { return saved; }
@@ -64,6 +71,7 @@ pub fn view(secret: &Value) -> Value {
         "keyTail": tail,
         "hasApiKey": !key.is_empty(),
         "hasSignKey": !sign_key.is_empty(),
+        "hasAccessToken": !oauth_token(secret).is_empty(),
         "plan": text(secret, &["plan", "planTier"])
     });
     if !username.is_empty() { result["username"] = json!(username); }
@@ -80,8 +88,27 @@ pub fn normalized(mut secret: Value) -> Value {
     json!({ "identity": identity, "public": public, "secret": secret, "desktop": false })
 }
 
-pub fn bundle(payload: &Value, previous: Option<&Value>, fresh: bool) -> Result<Value> {
-    bundle_with_session(payload, previous, fresh, "", "")
+/// 按官方 `0x14101093c` 解析 `signKey` / `sign_key` 对象（内层兼容 `keyId|key_id`、`signKey|sign_key`、`expireAt|expire_at`），
+/// 并兼容平铺字符串 `signKey` 形态。只更新非空字段，绝不用空串覆盖已有密钥。
+fn merge_sign_key(secret: &mut Value, container: &Value) {
+    let nested = if container["signKey"].is_object() {
+        &container["signKey"]
+    } else if container["sign_key"].is_object() {
+        &container["sign_key"]
+    } else {
+        &Value::Null
+    };
+    let source = if nested.is_object() { nested } else { container };
+    let key_id = text(source, &["keyId", "key_id"]);
+    let sign_key_value = if nested.is_object() {
+        text(source, &["signKey", "sign_key"])
+    } else {
+        text(container, &["signKey", "sign_key"])
+    };
+    let expire_at = scalar_field(source, &["expireAt", "expire_at"]);
+    if !key_id.is_empty() { secret["keyId"] = json!(key_id); }
+    if !sign_key_value.is_empty() { secret["signKey"] = json!(sign_key_value); }
+    if !expire_at.is_empty() { secret["signKeyExpireAt"] = json!(expire_at); }
 }
 
 /// 把 session-complete 端点的载荷合并进 secret，并兜底本次请求的 `sid` / `deviceId`。
@@ -94,16 +121,14 @@ pub fn bundle_with_session(
 ) -> Result<Value> {
     if !payload.is_object() { return Err(Error::http(502, "InsCode 会话端点未返回凭据对象")); }
     let data = if payload["data"].is_object() { &payload["data"] } else { payload };
-    let api_key = text(data, &["apiKey"]);
-    if api_key.is_empty() {
+    let api_key = text(data, &["apiKey", "apikey"]);
+    if api_key.is_empty() && (fresh || previous.is_none()) {
         let status = text(data, &["status"]);
-        if fresh || previous.is_none() {
-            return Err(Error::http(502, if status.is_empty() {
-                "InsCode 会话端点未返回 apiKey".to_string()
-            } else {
-                format!("InsCode 会话状态为 {status}，尚未取得 apiKey")
-            }));
-        }
+        return Err(Error::http(502, if status.is_empty() {
+            "InsCode 会话端点未返回 apiKey".to_string()
+        } else {
+            format!("InsCode 会话状态为 {status}，尚未取得 apiKey")
+        }));
     }
     let mut secret = previous.filter(|value| value.is_object()).cloned().unwrap_or_else(|| json!({}));
     if !api_key.is_empty() { secret["apiKey"] = json!(api_key); }
@@ -121,6 +146,17 @@ pub fn bundle_with_session(
     let user_id = scalar_field(data, &["userId", "uid", "user_id"]);
     if !user_id.is_empty() { secret["userId"] = json!(user_id); }
 
+    // 官方 `/complete` SUCCESS 解析器（0x141011842）读取 `token`（5）与 `tokenExpiresAt`（14）。
+    let oauth = text(data, &["token", "accessToken", "access_token"]);
+    if !oauth.is_empty() { secret["accessToken"] = json!(oauth); }
+    let oauth_exp = scalar_field(data, &["tokenExpiresAt", "token_expires_at"]);
+    if !oauth_exp.is_empty() { secret["tokenExpiresAt"] = json!(oauth_exp); }
+
+    if data["user"].is_object() {
+        let uid = scalar_field(&data["user"], &["id"]);
+        if !uid.is_empty() && scalar_field(&secret, &["userId"]).is_empty() { secret["userId"] = json!(uid); }
+    }
+
     let coding_plan = &data["codingPlan"];
     if coding_plan.is_object() {
         let plan = text(coding_plan, &["goodsName", "showPlanTier", "planType"]);
@@ -137,15 +173,7 @@ pub fn bundle_with_session(
             if !buckets.is_empty() { secret["buckets"] = json!(buckets); }
         }
     }
-    let sign_key = &data["signKey"];
-    if sign_key.is_object() {
-        let key_id = text(sign_key, &["keyId"]);
-        let sign_key_value = text(sign_key, &["signKey"]);
-        if !key_id.is_empty() { secret["keyId"] = json!(key_id); }
-        if !sign_key_value.is_empty() { secret["signKey"] = json!(sign_key_value); }
-        let expire_at = scalar_text(&sign_key["expireAt"]);
-        if !expire_at.is_empty() { secret["signKeyExpireAt"] = json!(expire_at); }
-    }
+    merge_sign_key(&mut secret, data);
 
     let sid = if sid_hint.trim().is_empty() { text(data, &["sid"]) } else { sid_hint.trim().to_string() };
     if !sid.is_empty() { secret["sid"] = json!(sid); }
@@ -186,20 +214,15 @@ pub fn normalize(params: &Value) -> Result<Value> {
     }
     let username = text(&payload, &["username", "userName"]);
     if !username.is_empty() { secret["username"] = json!(username); }
+    let user_id = scalar_field(&payload, &["userId", "uid"]);
+    if !user_id.is_empty() { secret["userId"] = json!(user_id); }
 
-    let key_id = {
-        let direct = text(&payload, &["keyId", "key_id"]);
-        if direct.is_empty() { text(&payload["signKey"], &["keyId", "key_id"]) } else { direct }
-    };
-    if !key_id.is_empty() { secret["keyId"] = json!(key_id); }
+    let oauth = text(&payload, &["accessToken", "access_token", "token"]);
+    if !oauth.is_empty() { secret["accessToken"] = json!(oauth); }
+    let oauth_exp = scalar_field(&payload, &["tokenExpiresAt", "token_expires_at"]);
+    if !oauth_exp.is_empty() { secret["tokenExpiresAt"] = json!(oauth_exp); }
 
-    let sign_key = if payload["signKey"].is_object() {
-        text(&payload["signKey"], &["signKey", "sign_key"])
-    } else {
-        text(&payload, &["signKey", "signKeyB64", "sign_key"])
-    };
-    if !sign_key.is_empty() { secret["signKey"] = json!(sign_key); }
-
+    merge_sign_key(&mut secret, &payload);
     let nickname = text(&payload, &["nickname"]);
     if !nickname.is_empty() { secret["nickname"] = json!(nickname); }
     let name = text(params, &["name"]);
@@ -209,62 +232,123 @@ pub fn normalize(params: &Value) -> Result<Value> {
 
 pub fn ensure() -> Result<String> { access(&sdk::account()?["secret"]) }
 
-fn session_not_ready_error(message: impl Into<String>) -> Error {
-    Error::http(503, message.into()).with_code("inscode_session_not_ready")
+const REFRESH_LEAD_MS: i64 = 60_000; // 官方 0x140fc4637：now + 60s >= token_expires_at 时主动刷新
+
+fn credential_refresh_unavailable(message: impl Into<String>) -> Error {
+    // 宿主 standard_semantic_for_code：credential_refresh_unavailable -> NoUsageRetry（蕴含不重试，但**不蕴含**重登）。
+    Error::http(503, message.into()).with_code("credential_refresh_unavailable")
 }
 
-/// 借 session-complete 端点尽力刷新 signKey / 套餐快照（仅在回读 `status == SUCCESS` 时更新）。
-///
-/// OAuth 会话状态（`WAITING`/`EXPIRED` 或会话端点 401/403）**不等于长期 `apiKey` 失效**，
-/// 因此刷新无法完成时返回普通 `inscode_session_not_ready`（HTTP 503）Err：
-/// - 不携带 `relogin_required` 语义，避免误把可用账号标记为「需要重新登录」；
-/// - 绝不返回 `Ok(旧 token)` 冒充刷新成功（那会触发宿主 `note_refresh_success` 清掉失败计数）；
-/// - 只有 secret 实际变化时才 CAS 写回，避免无谓推进宿主 `credential_stamp`。
-pub fn refresh() -> Result<String> {
-    let initial = sdk::account()?;
-    if text(&initial["secret"], &["sid"]).is_empty() {
-        return Err(session_not_ready_error(
-            "当前账号没有 OAuth 会话 sid，无法通过会话端点刷新签名密钥（现有 API Key 不受影响）",
-        ));
+fn refresh_transient(message: impl Into<String>) -> Error {
+    Error::http(503, message.into()).with_code("inscode_refresh_transient")
+}
+
+fn merge_refresh_payload(mut secret: Value, data: &Value) -> Value {
+    let token = text(data, &["access_token", "accessToken"]);
+    if !token.is_empty() { secret["accessToken"] = json!(token); }
+    let token_exp = scalar_field(data, &["token_expires_at", "tokenExpiresAt"]);
+    if !token_exp.is_empty() { secret["tokenExpiresAt"] = json!(token_exp); }
+    merge_sign_key(&mut secret, data);
+    if data["user"].is_object() {
+        let uid = scalar_field(&data["user"], &["id"]);
+        if !uid.is_empty() { secret["userId"] = json!(uid); }
+        let name = text(&data["user"], &["name"]);
+        if !name.is_empty() { secret["nickname"] = json!(name); }
     }
+    secret
+}
+
+/// 官方 OAuth 刷新核心：调 `/v1/codex/auth/token/refresh?deviceId=...` 并 CAS 写回新 `accessToken` / `signKey`。
+///
+/// 成功返回**更新后的最新 secret**（或本来就无需变更时的当前 secret）。
+/// 只有 HTTP 401（官方 `0x140dde8f8 cmp r14d, 0x191`）返回标准码 `relogin_required`；其余 5xx/网络/业务码错误
+/// 一律不携带重登语义，避免把网关抖动或误配误标成「需要重新登录」。绝不写空 `access_token`，绝不重跑 `/complete`。
+pub(crate) fn refresh_secret() -> Result<Value> {
     let _lock = AccountLock::acquire()?;
     for attempt in 0..2 {
         let current = sdk::account()?;
         let current_secret = current["secret"].clone();
-        let sid = text(&current_secret, &["sid"]);
-        if sid.is_empty() {
-            return Err(session_not_ready_error("OAuth 会话 sid 已不存在，无法刷新签名密钥"));
-        }
+        let oauth = oauth_token(&current_secret);
         let device_id = text(&current_secret, &["deviceId"]);
-        let payload = match login::fetch_session_once_timeout(&sid, &device_id, 8_000) {
-            Ok(value) => value,
-            Err(error) if error.code.as_deref() == Some("inscode_bind_unauthorized") => {
-                return Err(session_not_ready_error(
-                    "会话端点拒绝了回读请求（源语义为端点/设备头被拒），未刷新签名密钥；不代表 API Key 已失效",
-                ));
-            }
-            Err(error) => return Err(error),
-        };
-        let data = if payload["data"].is_object() { &payload["data"] } else { &payload };
-        let status = text(data, &["status"]).to_ascii_uppercase();
-        if status != "SUCCESS" {
-            let shown = if status.is_empty() { "空".to_string() } else { status };
-            return Err(session_not_ready_error(
-                format!("会话回读当前状态为 {shown}，暂未返回可刷新的密钥（OAuth 会话状态不代表 API Key 失效）"),
+        if oauth.is_empty() || device_id.is_empty() {
+            return Err(credential_refresh_unavailable(
+                "当前账号没有 OAuth access_token 或 deviceId（手动 API Key 或旧版登录的账号），无法调用官方续期接口；现有 API Key 不受影响，如需自动续签签名密钥请重新用浏览器登录一次",
             ));
         }
-        let next = bundle_with_session(&payload, Some(&current_secret), false, &sid, &device_id)?;
-        let next_access = access(&next)?;
-        if next == current_secret { return Ok(next_access); }
+        let url = upstream::refresh_url(&device_id);
+        let headers = upstream::refresh_headers(&oauth, &device_id)?;
+        let response = http::open_timeout("POST", &url, headers, None, 10_000)
+            .map_err(|error| refresh_transient(format!("InsCode 续期请求未完成：{}", error.message)))?;
+        let status = response.status;
+        let body_bytes = response.bytes(2 * 1024 * 1024).unwrap_or_default();
+        if status == 401 {
+            return Err(Error::http(401, "InsCode OAuth 登录态已失效（续期接口返回 401），请重新用浏览器登录")
+                .with_code("relogin_required"));
+        }
+        let parsed: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+        if !(200..300).contains(&status) {
+            let detail = parsed.as_ref()
+                .map(|v| text(v, &["msg", "message", "err"]))
+                .unwrap_or_else(|| String::from_utf8_lossy(&body_bytes).chars().take(200).collect());
+            let suffix = if detail.trim().is_empty() { String::new() } else { format!("：{}", errors::truncate_utf8(detail.trim(), 300)) };
+            return Err(refresh_transient(format!("InsCode 续期接口返回 HTTP {status}{suffix}")));
+        }
+        let payload = parsed.ok_or_else(|| refresh_transient("InsCode 续期响应不是有效 JSON"))?;
+        if errors::business_error(&payload) || payload.get("code").is_some_and(|c| scalar_text(c) != "200") {
+            let detail = text(&payload, &["msg", "message", "err"]);
+            return Err(refresh_transient(if detail.is_empty() {
+                "InsCode 续期响应业务码非 200".to_string()
+            } else {
+                format!("InsCode 续期失败：{}", errors::truncate_utf8(&detail, 300))
+            }));
+        }
+        let data = &payload["data"];
+        if !data.is_object() {
+            return Err(refresh_transient("InsCode 刷新响应缺少 data 对象"));
+        }
+        let new_token = text(data, &["access_token", "accessToken"]);
+        if new_token.is_empty() {
+            return Err(refresh_transient("刷新响应缺少 access_token"));
+        }
+        // 与官方一致：保留原长期 `apiKey`（官方刷新只写 auth.json 与 taotoken.json 的 sign_key，不换 apiKey），
+        // 同时保持 `deviceId`、`accountIdentity` 不变（由 current_secret 原样保留）。
+        let next = merge_refresh_payload(current_secret.clone(), data);
+        if next == current_secret { return Ok(next); }
         let public = view(&next);
         let result = sdk::host("account.update", json!({
             "expect": current_secret, "secret": next, "public": public
         }))?;
-        if result["updated"] == true { return Ok(next_access); }
+        if result["updated"] == true { return Ok(next); }
         if attempt == 0 { continue; }
         return Err(Error::http(409, "InsCode 账号凭据正在被其他任务更新，请稍后重试").with_code("inscode_cas_conflict"));
     }
     Err(Error::http(409, "InsCode 账号凭据并发更新冲突").with_code("inscode_cas_conflict"))
+}
+
+/// 宿主 `token.refresh`：走官方 `/auth/token/refresh` 续期 OAuth 令牌与 `signKey`，返回网关 `apiKey` 字符串。
+pub fn refresh() -> Result<String> {
+    let secret = refresh_secret()?;
+    access(&secret)
+}
+
+pub(crate) fn is_expiring_at(secret: &Value, now_ms: i64, lead_ms: i64) -> bool {
+    if oauth_token(secret).is_empty() || text(secret, &["deviceId"]).is_empty() { return false; }
+    let exp = scalar_field(secret, &["tokenExpiresAt", "token_expires_at"]);
+    if exp.is_empty() { return false; }
+    let Some(exp_ms) = time::parse_time_ms(&Value::String(exp)) else { return false };
+    now_ms.saturating_add(lead_ms.max(0)) >= exp_ms
+}
+
+/// 宿主 `token.expiring`：只对持有 OAuth 凭据的账号按 `tokenExpiresAt`（默认提前 60s，取宿主 `minLeadMs` 较大值）判断。
+pub fn expiring(params: &Value) -> bool {
+    let Ok(record) = sdk::account() else { return false };
+    let lead = sdk::expiring_lead(params, REFRESH_LEAD_MS);
+    is_expiring_at(&record["secret"], sdk::now(), lead)
+}
+
+/// 判断 OAuth `access_token` 是否已接近或到达过期时间（供 `usage.query` 决定是否先主动续期）。
+pub(crate) fn oauth_expiring_soon(secret: &Value) -> bool {
+    is_expiring_at(secret, sdk::now(), REFRESH_LEAD_MS)
 }
 
 #[cfg(test)]
@@ -272,11 +356,12 @@ mod tests {
     use super::*;
 
     fn fixture_payload() -> Value {
-        // 形状取自 magpie-inscode test/oauth.test.mjs 标注的真实端点夹具。
         json!({
             "code": 200, "msg": "success",
             "data": {
-                "sid": "server-sid", "status": "SUCCESS", "apiKey": "sk-test-key-123456",
+                "sid": "server-sid", "status": "SUCCESS",
+                "token": "oauth-access-token-abc", "tokenExpiresAt": 1_794_119_766_000_i64,
+                "apiKey": "sk-test-key-123456",
                 "username": "alice", "nickname": "Alice",
                 "codingPlan": {
                     "goodsName": "Free Plan", "planTier": "free", "periodEnd": "2026-12-31 23:59:59",
@@ -299,6 +384,7 @@ mod tests {
         assert_eq!(first["public"]["name"], "同名备注");
         assert_ne!(first["secret"]["accountIdentity"], json!("user-InsCode 账号"));
         assert!(first["secret"]["accountIdentity"].as_str().unwrap().starts_with("credential-"));
+        assert_eq!(first["public"]["hasAccessToken"], false);
     }
 
     #[test]
@@ -311,25 +397,63 @@ mod tests {
     }
 
     #[test]
-    fn bundle_persists_session_sid_and_device_id_hints_and_reads_fixture_fields() {
+    fn bundle_persists_token_sign_key_and_session_hints() {
         let mut payload = fixture_payload();
-        // 模拟上游响应不回传 sid：用请求时的 sid 兜底。
         payload["data"].as_object_mut().unwrap().remove("sid");
         let secret = bundle_with_session(&payload, None, true, "request-sid-123", "device-uuid-456").unwrap();
         assert_eq!(secret["sid"], "request-sid-123");
         assert_eq!(secret["deviceId"], "device-uuid-456");
         assert_eq!(secret["keyId"], "kid-1");
         assert_eq!(secret["signKey"], "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+        assert_eq!(secret["accessToken"], "oauth-access-token-abc");
+        assert_eq!(secret["tokenExpiresAt"], "1794119766000");
         assert_eq!(secret["signKeyExpireAt"], "2026-11-28 00:11:56");
         assert_eq!(secret["plan"], "Free Plan");
         assert_eq!(secret["models"], json!(["deepseek-v4-flash", "deepseek-flash"]));
         assert_eq!(identity(&secret), "user-alice");
+        let public = view(&secret);
+        assert_eq!(public["hasAccessToken"], true);
+        assert!(!public.to_string().contains("oauth-access-token-abc"), "public 视图不得泄露 OAuth token");
+        assert!(!public.to_string().contains("sk-test-key-123456"));
+    }
+
+    #[test]
+    fn bundle_supports_official_aliases_and_does_not_clobber_with_empty() {
+        let payload = json!({
+            "code": 200,
+            "data": {
+                "status": "SUCCESS", "apikey": "fallback-apikey-99",
+                "sign_key": { "key_id": "kid-9", "sign_key": "QUJD", "expire_at": "2027-01-01 00:00:00" },
+                "access_token": "acc-9", "token_expires_at": "1794120000"
+            }
+        });
+        let secret = bundle_with_session(&payload, None, true, "sid-9", "dev-9").unwrap();
+        assert_eq!(secret["apiKey"], "fallback-apikey-99");
+        assert_eq!(secret["keyId"], "kid-9");
+        assert_eq!(secret["signKey"], "QUJD");
+        assert_eq!(secret["signKeyExpireAt"], "2027-01-01 00:00:00");
+        assert_eq!(secret["accessToken"], "acc-9");
+        assert_eq!(secret["tokenExpiresAt"], "1794120000");
+
+        // 空字段不得覆盖旧值
+        let next = merge_refresh_payload(secret.clone(), &json!({
+            "access_token": "acc-new", "token_expires_at": 1794120999000_i64,
+            "signKey": { "keyId": "kid-10", "signKey": "", "expireAt": "" },
+            "user": { "id": "u-42", "name": "Bob" }
+        }));
+        assert_eq!(next["accessToken"], "acc-new");
+        assert_eq!(next["tokenExpiresAt"], "1794120999000");
+        assert_eq!(next["keyId"], "kid-10");
+        assert_eq!(next["signKey"], "QUJD", "空 signKey 不得覆盖旧密钥");
+        assert_eq!(next["userId"], "u-42");
+        assert_eq!(next["nickname"], "Bob");
+        assert_eq!(next["apiKey"], "fallback-apikey-99", "续期不得覆盖长期 apiKey");
     }
 
     #[test]
     fn bundle_preserves_previous_device_id_and_identity_on_refresh() {
         let prev = json!({ "apiKey": "old-key", "deviceId": "dev-keep", "accountIdentity": "credential-keep" });
-        let next = bundle(&fixture_payload(), Some(&prev), false).unwrap();
+        let next = bundle_with_session(&fixture_payload(), Some(&prev), false, "", "").unwrap();
         assert_eq!(next["deviceId"], "dev-keep");
         assert_eq!(next["accountIdentity"], "credential-keep");
         assert_eq!(next["apiKey"], "sk-test-key-123456");
@@ -346,11 +470,33 @@ mod tests {
     }
 
     #[test]
-    fn session_refresh_miss_is_not_marked_as_relogin() {
-        let err = session_not_ready_error("会话状态为 WAITING");
-        assert_eq!(err.status, Some(503));
-        assert_eq!(err.code.as_deref(), Some("inscode_session_not_ready"));
-        assert_eq!(err.credential_scope, None);
-        assert_eq!(err.account_semantic, None);
+    fn expiring_only_for_oauth_accounts_near_token_expiry() {
+        let now = 1_794_119_700_000_i64;
+        let exp = now + 30_000;
+        assert!(is_expiring_at(&json!({
+            "accessToken": "tok", "deviceId": "d", "tokenExpiresAt": exp
+        }), now, 60_000));
+        assert!(!is_expiring_at(&json!({
+            "accessToken": "tok", "deviceId": "d", "tokenExpiresAt": now + 3_600_000
+        }), now, 60_000));
+        assert!(!is_expiring_at(&json!({ "apiKey": "k", "tokenExpiresAt": exp }), now, 60_000));
+        assert!(!is_expiring_at(&json!({
+            "accessToken": "tok", "tokenExpiresAt": exp
+        }), now, 60_000), "缺 deviceId 不触发后台刷新");
+        // 秒级输入自动识别为秒
+        assert!(is_expiring_at(&json!({
+            "accessToken": "tok", "deviceId": "d", "tokenExpiresAt": (now + 30_000) / 1000
+        }), now, 60_000));
+    }
+
+    #[test]
+    fn error_codes_do_not_accidentally_imply_relogin() {
+        let unavail = credential_refresh_unavailable("no oauth token");
+        assert_eq!(unavail.code.as_deref(), Some("credential_refresh_unavailable"));
+        assert_ne!(unavail.code.as_deref(), Some("relogin_required"));
+        let trans = refresh_transient("http 503");
+        assert_eq!(trans.code.as_deref(), Some("inscode_refresh_transient"));
+        assert_eq!(trans.account_semantic, None);
+        assert_eq!(trans.credential_scope, None);
     }
 }

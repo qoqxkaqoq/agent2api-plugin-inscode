@@ -1,13 +1,21 @@
-//! magpie-inscode 业务规则 → Agent2API 独立 WASM 提供商插件移植与适配。
+//! InsCode（CSDN TaoToken）Agent2API WASM 提供商插件（协议对齐官方 InsCode 桌面客户端 v2.4.5）。
 //!
-//! 协议事实来源：`https://github.com/KmBase/magpie-inscode`（MIT）及其参照的 `inscode2api`；
-//! 宿主接口与工程结构参照 `ProvidersPlugin/Agent2Providers`（AGPL-3.0-only）及官方 `atomcode` 插件。
+//! 协议事实经官方 v2.4.5 二进制（`InsCode.exe`，Authenticode 签名有效）纯静态反汇编与前端明文交叉核验，
+//! 并参考 `https://github.com/KmBase/magpie-inscode`（MIT）；宿主接口遵循 `ProvidersPlugin/Agent2Providers`。
 //!
-//! - **登录**：浏览器 OAuth（UUID `sid` + 持久化 `deviceId`），需 `login.interaction.v1` 获取宿主 `flow`；
-//!   另提供手动 API Key（含可选 keyId/signKey）表单。
-//! - **对话**：`POST https://taotoken.net/api/v1/chat/completions`，Bearer + `X-Tt` 签名头，SSE 首段缓冲。
-//! - **模型**：账号 `supportModels` 优先、`GET /api/v1/models` 兜底，经 `catalog.accounts.v1` 按账号隔离。
-//! - **用量**：幂等 session-complete 回读 `codingPlan.buckets` 的 5 小时窗口（60 秒会话缓存，只读不写凭据）。
+//! - **登录**：浏览器 OAuth `https://taotoken.net/oauth?sid=<uuid4>` 后轮询
+//!   `POST https://api.taotoken.net/v1/codex/session/{sid}/complete?deviceId=...`（仅登录期间调用；
+//!   只把 `EXPIRED`/`CONSUMED` 判终态），SUCCESS 持久化 `apiKey`、OAuth `token`（存为 `accessToken`）、
+//!   `tokenExpiresAt`、`signKey`/`keyId` 与 `deviceId`；另提供手动 API Key 表单。
+//! - **对话**：`POST https://api.taotoken.net/coding/v1/chat/completions`，Bearer `apiKey` +
+//!   6 个 `X-Tt-*` 签名头（canonical path 为 `/coding/v1/chat/completions`）+ `x-inscode-tt-request-id`，SSE 首段缓冲。
+//! - **续期**：`POST https://api.taotoken.net/v1/codex/auth/token/refresh?deviceId=...`（Bearer OAuth `accessToken`），
+//!   轮换 `accessToken` 与 `signKey`；401 才报 `relogin_required`，`token.expiring` 按 `tokenExpiresAt` 判定。
+//! - **模型**：账号 `supportModels` 定范围 + 官方公开目录 `/v1/open/model/model_list` 补 `contextLen` 等元数据，
+//!   `/coding/v1/models`（回落 `/v1/models`）按 Key 拉取兜底，经 `catalog.accounts.v1` 按账号隔离；
+//!   上游未给窗口时省略 `maxInputTokens`。
+//! - **用量**：`GET https://api.taotoken.net/v1/codex/coding_plan/overview`（Bearer OAuth `accessToken`，不依赖 sid），
+//!   映射 5 小时窗口 `buckets`（60 秒会话缓存，只读不写凭据；失败回退快照或标准 `usage_unavailable`）。
 
 mod account;
 mod chat;
@@ -69,8 +77,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "account.identity" => Ok(json!(account::identity(&params["secret"]))),
         "token.ensure" => Ok(json!(account::ensure()?)),
         "token.refresh" => Ok(json!(account::refresh()?)),
-        // 不做后台定时续期：OAuth /complete 会话在登录后常回 WAITING，定时刷新只会累计失败。
-        "token.expiring" => Ok(json!(false)),
+        // 仅当 secret 含 OAuth accessToken/deviceId 且 tokenExpiresAt 临近时触发后台续期（手动 API Key 永不触发）。
+        "token.expiring" => Ok(json!(account::expiring(&params))),
         "login.start" => login::start(&params),
         "login.poll" => login::poll(&params),
         "login.cancel" => login::cancel(),

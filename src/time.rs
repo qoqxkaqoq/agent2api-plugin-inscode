@@ -44,7 +44,7 @@ fn from_text_ms(text: &str) -> Option<i64> {
         return Some(dt.timestamp_millis());
     }
     let offset = FixedOffset::east_opt(8 * 3600)?;
-    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(text, fmt) {
             if let Some(dt) = naive.and_local_timezone(offset).single() {
                 return Some(dt.timestamp_millis());
@@ -93,6 +93,8 @@ mod tests {
         assert_eq!(naive, rfc);
         assert_eq!(naive, offset_rfc);
         assert_eq!(parse_time_ms(&json!("2026-11-28 00:11:56")).is_some(), true);
+        assert_eq!(parse_time_ms(&json!("2026-10-29 03:30")), Some(parse_time_ms(&json!("2026-10-29 03:30:00")).unwrap()));
+        assert_eq!(parse_time_ms(&json!("2026-10-29T03:30")), Some(parse_time_ms(&json!("2026-10-29 03:30:00")).unwrap()));
         assert_eq!(parse_time_ms(&json!("not a time")), None);
     }
 

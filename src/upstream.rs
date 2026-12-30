@@ -1,27 +1,67 @@
-//! 上游网关地址与公共请求头。
+//! 上游网关地址与公共请求头（对齐官方 InsCode 桌面客户端 v2.4.5 反汇编事实）。
 //!
-//! 模型与对话走控制台网关 `https://taotoken.net/api/v1`（对话 POST 需要 `X-Tt` 签名）；
-//! 登录会话端点走应用侧 `https://api.taotoken.net`。
+//! 官方 `taotoken_env.rs`（`0x14091f219`）生产环境 API 根地址是 `https://api.taotoken.net`，派生两套前缀：
+//! - `/v1/codex`：登录会话认领 `/session/{sid}/complete`、OAuth 刷新 `/auth/token/refresh`、套餐概览 `/coding_plan/overview`；
+//! - `/coding/v1` 与 `/v1`：Coding Plan 模型目录与对话；签名闭包 canonical path 写死 `/coding/v1/chat/completions`。
+//!
+//! 官方公共 reqwest 客户端（`0x14091f12e` + UA 构造器 `0x140793760`）默认 UA 为
+//! `InsCode/2.4.5(atomcode/5.2.3)`（`atomcode` 内嵌包版本 `5.2.3`）；业务请求带
+//! `x-inscode-tt-request-id`（每次新生成的 36 字符 UUID v4）。
 
-use agent2api_wasm_sdk::{json, http, Error, Result, Value};
+use agent2api_wasm_sdk::{self as sdk, json, http, Error, Result, Value};
+use base64::{engine::general_purpose::STANDARD, Engine};
 
 use super::errors;
 
-pub const GATEWAY_BASE: &str = "https://taotoken.net/api/v1";
 pub const BIND_BASE: &str = "https://api.taotoken.net";
 pub const BIND_PATH: &str = "/v1/codex/session/{sid}/complete";
 pub const OAUTH_URL: &str = "https://taotoken.net/oauth";
 
-pub fn gateway_base() -> String { GATEWAY_BASE.trim_end_matches('/').to_string() }
+pub const CHAT_URL: &str = "https://api.taotoken.net/coding/v1/chat/completions";
+pub const CHAT_CANONICAL_PATH: &str = "/coding/v1/chat/completions";
+pub const MODELS_CODING_URL: &str = "https://api.taotoken.net/coding/v1/models";
+pub const MODELS_V1_URL: &str = "https://api.taotoken.net/v1/models";
+pub const MODEL_CATALOG_URL: &str = "https://api.taotoken.net/v1/open/model/model_list";
+pub const CODING_PLAN_OVERVIEW_URL: &str = "https://api.taotoken.net/v1/codex/coding_plan/overview";
+pub const USER_AGENT: &str = "InsCode/2.4.5(atomcode/5.2.3)";
+
+/// 由宿主安全随机数生成连字符小写 UUID v4（与官方 `0x14091f321` 一致）。
+pub fn uuid_v4() -> Result<String> {
+    let random = sdk::host("random.bytes", json!({ "length": 16 }))?;
+    let mut bytes = STANDARD.decode(random.as_str().unwrap_or(""))
+        .map_err(|_| Error::new("宿主随机数无效"))?;
+    if bytes.len() != 16 { return Err(Error::new("宿主随机数长度无效")); }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        hex[0..4].concat(), hex[4..6].concat(), hex[6..8].concat(), hex[8..10].concat(), hex[10..16].concat()
+    ))
+}
+
+/// 官方 reqwest 客户端默认头（仅 UA）。
+pub fn client_headers() -> Value {
+    json!({ "user-agent": USER_AGENT })
+}
 
 pub fn headers(token: Option<&str>) -> Value {
     let mut headers = json!({
         "accept": "application/json",
-        "content-type": "application/json",
-        "user-agent": "agent2api-wasm-inscode/0.1.3"
+        "user-agent": USER_AGENT
     });
-    if let Some(token) = token { headers["authorization"] = json!(format!("Bearer {token}")); }
+    if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
+        headers["authorization"] = json!(format!("Bearer {token}"));
+    }
     headers
+}
+
+/// 追加 `x-inscode-tt-request-id`（每次请求新生成的 UUID v4；不参与 HMAC canonical）。
+pub fn with_request_id(mut headers: Value) -> Result<Value> {
+    if let Some(fields) = headers.as_object_mut() {
+        fields.insert("x-inscode-tt-request-id".to_string(), json!(uuid_v4()?));
+    }
+    Ok(headers)
 }
 
 fn lossy_text(bytes: &[u8]) -> Value {
@@ -51,12 +91,6 @@ pub fn response_json(response: http::Response) -> Result<Value> {
     Ok(value)
 }
 
-pub fn get(path: &str, token: &str) -> Result<Value> {
-    response_json(http::open_timeout(
-        "GET", &format!("{}{path}", gateway_base()), headers(Some(token)), None, 20_000,
-    )?)
-}
-
 fn encode_component(value: &str) -> String {
     let mut out = String::new();
     for byte in value.as_bytes() {
@@ -77,10 +111,24 @@ pub fn bind_url(sid: &str, device_id: &str) -> String {
     url
 }
 
-pub fn bind_headers(device_id: &str) -> Value {
-    let mut headers = headers(None);
+/// `/complete` 请求头：官方只有 `X-Tt-Device-Id`、`x-inscode-tt-request-id` 与默认 UA，空 body、无 Content-Type。
+pub fn bind_headers(device_id: &str) -> Result<Value> {
+    let mut headers = client_headers();
     if !device_id.is_empty() { headers["x-tt-device-id"] = json!(device_id); }
-    headers
+    with_request_id(headers)
+}
+
+/// 官方刷新接口 URL：`https://api.taotoken.net/v1/codex/auth/token/refresh?deviceId=...`。
+pub fn refresh_url(device_id: &str) -> String {
+    format!("{BIND_BASE}/v1/codex/auth/token/refresh?deviceId={}", encode_component(device_id))
+}
+
+/// `/auth/token/refresh` 请求头：Bearer 旧 `access_token` + `X-Tt-Device-Id` + `x-inscode-tt-request-id`。
+pub fn refresh_headers(access_token: &str, device_id: &str) -> Result<Value> {
+    let mut headers = client_headers();
+    headers["authorization"] = json!(format!("Bearer {access_token}"));
+    headers["x-tt-device-id"] = json!(device_id);
+    with_request_id(headers)
 }
 
 #[cfg(test)]
@@ -88,11 +136,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bind_url_percent_encodes_special_characters() {
+    fn bind_and_refresh_urls_percent_encode() {
         assert_eq!(bind_url("550e8400-e29b-41d4-a716-446655440000", "dev+1&x=2/中"),
             "https://api.taotoken.net/v1/codex/session/550e8400-e29b-41d4-a716-446655440000/complete?deviceId=dev%2B1%26x%3D2%2F%E4%B8%AD");
         assert_eq!(bind_url("s/1", ""), "https://api.taotoken.net/v1/codex/session/s%2F1/complete");
-        assert!(!bind_headers("dev-1")["x-tt-device-id"].is_null());
-        assert!(bind_headers("")["x-tt-device-id"].is_null());
+        assert_eq!(refresh_url("dev 1"), "https://api.taotoken.net/v1/codex/auth/token/refresh?deviceId=dev%201");
+        assert_eq!(CHAT_CANONICAL_PATH, "/coding/v1/chat/completions");
+        assert_eq!(CHAT_URL, "https://api.taotoken.net/coding/v1/chat/completions");
+        assert!(client_headers()["user-agent"].as_str().unwrap().starts_with("InsCode/2.4.5(atomcode/"));
     }
 }

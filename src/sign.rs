@@ -1,21 +1,23 @@
-//! Taotoken `X-Tt` 客户端签名（对话等 POST 请求）。
+//! Taotoken `X-Tt` 客户端签名（对话 POST 请求）。
 //!
-//! 网关对只带 Bearer 的 POST 回 `401 invalid_client_signature`：
+//! 与官方 InsCode v2.4.5 签名器（`0x1407f8a5b`）逐指令对齐：
+//! - HMAC 密钥：`signKey` trim 后 base64 解码（我们宽松兼容空白/url-safe/无 padding，为官方输入超集）；
+//! - 规范串：`POST\n{canonical_path}\n{ts_ms}\n{nonce_b64}\n{key_id}\n{body_sha256_hex}`（无尾换行）；
+//! - 官方签名闭包 canonical_path 硬编码为 `/coding/v1/chat/completions`（`0x14103260c` / `0x140631c1e`），
+//!   因此调用方必须显式传入该常量，而不是任意 URL 的 `.path()`；
+//! - `ts` 为 Unix 毫秒十进制字符串，`nonce` 为 16 字节随机数的 24 字符标准 base64（带 padding）；
+//! - `body_sha256` 与 `X-Tt-Sign` 均为小写 hex。
 //!
-//! - HMAC 密钥：账号 `signKey` **base64 解码**后的原始字节（兼容空白、url-safe 与无 padding）；
-//! - 规范串：`POST\n{path}\n{ts_ms}\n{nonce_b64}\n{key_id}\n{body_sha256_hex}`；
-//! - `X-Tt-Sign` = HMAC-SHA256 小写十六进制。
-//!
-//! 签名头发送 `x-tt-keyid`、`x-tt-ts`、`x-tt-nonce`、`x-tt-sign`、`x-tt-sign-version`（`v1`）
-//! 以及非空时的 `x-tt-device-id`；GET 端点（如 `/api/v1/models`）纯 Bearer 不签名。
-//! 算法与 magpie-inscode `sign.mjs`（对应 InsCode 客户端 `signer.rs` / `inscode2api/signer.py`）一致。
+//! 签名器输出 6 个头：`X-Tt-KeyId`、`X-Tt-Ts`、`X-Tt-Nonce`、`X-Tt-Sign`、`X-Tt-Sign-Version: v1`、
+//! `X-Tt-Device-Id`；外层 wrapper（`0x1407f1eff`）在签名后**再追加第 7 个头** `x-inscode-tt-request-id`（UUID v4）。
+//! GET `/models` 等查询接口不签名，纯 Bearer。
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD}, Engine};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-use super::account;
+use super::{account, upstream};
 
 pub const SIGN_VERSION: &str = "v1";
 
@@ -23,8 +25,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
 
-fn canonical(path: &str, ts_ms: &str, nonce_b64: &str, key_id: &str, body_sha_hex: &str) -> String {
-    format!("POST\n{path}\n{ts_ms}\n{nonce_b64}\n{key_id}\n{body_sha_hex}")
+fn canonical(canonical_path: &str, ts_ms: &str, nonce_b64: &str, key_id: &str, body_sha_hex: &str) -> String {
+    format!("POST\n{canonical_path}\n{ts_ms}\n{nonce_b64}\n{key_id}\n{body_sha_hex}")
 }
 
 fn sign_hex(key: &[u8], canonical: &str) -> Result<String> {
@@ -34,7 +36,7 @@ fn sign_hex(key: &[u8], canonical: &str) -> Result<String> {
     Ok(hex(&mac.finalize().into_bytes()))
 }
 
-/// 与源 `Buffer.from(..., 'base64')` 的宽松输入习惯对齐：去全部空白、兼容标准/url-safe、补齐或省略 padding。
+/// 兼容宽松 base64 输入：去全部空白、兼容标准/url-safe、补齐或省略 padding（官方合法密钥的输入超集）。
 fn decode_sign_key(raw: &str) -> Option<Vec<u8>> {
     let cleaned: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
     if cleaned.is_empty() { return None; }
@@ -46,19 +48,19 @@ fn decode_sign_key(raw: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// 为一次上游 POST 生成 `X-Tt-*` 签名头。
+/// 为一次上游 POST 生成 6 个 `X-Tt-*` 头以及 wrapper 追加的 `x-inscode-tt-request-id`。
 ///
-/// 缺少 keyId/signKey 或密钥无法解码时本地提前返回明确错误（源插件会发裸 Bearer，但 taotoken 网关
-/// 对未签名 POST 必回 `401 invalid_client_signature`，本地 fail-fast 能直接告诉用户要补什么）。
-pub fn headers(url: &str, body: &[u8], mut headers: Value) -> Result<Value> {
-    let parsed = url::Url::parse(url).map_err(|_| Error::http(400, "InsCode 网关地址无效"))?;
-    if parsed.scheme() != "https" { return Err(Error::http(400, "InsCode 网关地址必须是 https")); }
-    let path = parsed.path().to_string();
+/// `canonical_path` 显式传入官方签名的规范路径（对话固定 `upstream::CHAT_CANONICAL_PATH`）。
+/// 缺少 keyId/signKey 或密钥无法解码时本地提前返回明确错误，避免把请求打成无效签名风暴。
+pub fn headers(canonical_path: &str, body: &[u8], mut headers: Value) -> Result<Value> {
+    if !canonical_path.starts_with('/') || canonical_path.len() > 512 {
+        return Err(Error::http(400, "InsCode 签名规范路径无效").with_code("inscode_sign_path_invalid"));
+    }
     let record = sdk::account()?;
     let secret = &record["secret"];
-    let key_id = account::text(secret, &["keyId"]);
-    let sign_key_b64 = account::text(secret, &["signKey"]);
-    let device_id = account::text(secret, &["deviceId"]);
+    let key_id = account::text(secret, &["keyId", "key_id"]);
+    let sign_key_b64 = account::text(secret, &["signKey", "sign_key"]);
+    let device_id = account::text(secret, &["deviceId", "device_id"]);
     if key_id.is_empty() || sign_key_b64.is_empty() {
         return Err(Error::http(401, "InsCode 账号缺少签名密钥（keyId/signKey），对话请求会被网关拒绝；请重新用浏览器登录以获取签名密钥，或在账号中补填签名密钥")
             .with_code("inscode_sign_key_missing"));
@@ -75,16 +77,21 @@ pub fn headers(url: &str, body: &[u8], mut headers: Value) -> Result<Value> {
     if nonce.len() != 16 { return Err(Error::new("InsCode 签名随机数长度无效")); }
     let nonce_b64 = STANDARD.encode(&nonce);
     let body_sha = hex(&Sha256::digest(body));
-    let canonical = canonical(&path, &ts_ms.to_string(), &nonce_b64, &key_id, &body_sha);
+    let canonical = canonical(canonical_path, &ts_ms.to_string(), &nonce_b64, &key_id, &body_sha);
     let signature = sign_hex(&key, &canonical)?;
     let fields = headers.as_object_mut().ok_or_else(|| Error::new("InsCode 请求头无效"))?;
-    fields.retain(|name, _| !name.to_ascii_lowercase().starts_with("x-tt-"));
+    fields.retain(|name, _| {
+        let lower = name.to_ascii_lowercase();
+        !lower.starts_with("x-tt-") && lower != "x-inscode-tt-request-id"
+    });
     fields.insert("x-tt-keyid".into(), json!(key_id));
     fields.insert("x-tt-ts".into(), json!(ts_ms.to_string()));
     fields.insert("x-tt-nonce".into(), json!(nonce_b64));
     fields.insert("x-tt-sign".into(), json!(signature));
     fields.insert("x-tt-sign-version".into(), json!(SIGN_VERSION));
-    if !device_id.is_empty() { fields.insert("x-tt-device-id".into(), json!(device_id)); }
+    fields.insert("x-tt-device-id".into(), json!(device_id));
+    // 官方 wrapper 在签名之后追加 x-inscode-tt-request-id，不进入 canonical。
+    fields.insert("x-inscode-tt-request-id".into(), json!(upstream::uuid_v4()?));
     Ok(headers)
 }
 
@@ -96,7 +103,7 @@ mod tests {
     const KEY_ID: &str = "0123456789abcdef0123456789abcdef";
     const TS: &str = "1700000000000";
     const NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAA=="; // 16 个 0 字节的 base64
-    const PATH: &str = "/api/v1/chat/completions";
+    const PATH: &str = crate::upstream::CHAT_CANONICAL_PATH;
 
     fn sign_for(body: &[u8]) -> String {
         let key = STANDARD.decode(KEY_B64).unwrap();
@@ -107,28 +114,27 @@ mod tests {
     #[test]
     fn matches_independent_vector_with_body() {
         assert_eq!(sign_for(b"{\"hello\":\"world\"}"),
-            "9767d716cee17edef4ff22f92dc33d29324c2ff3286b795eea5391dd8b4e2d54");
+            "1cfd1ac7c8ee2d54dae9567eaa3d2c4da494f3abda286742f2b83d49308f5539");
     }
 
     #[test]
     fn matches_independent_vector_empty_body() {
         assert_eq!(hex(&Sha256::digest(b"")),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(sign_for(b""),
-            "0eb5ca8f7cf618f0be4b670bf02e80ba69416d32e09f8a7ce8b47dee7a025199");
+        assert_eq!(sign_for(b""), "ccccb5baeb00eaab2fb6d385c203fa062e6075826923a82ecc53226af577d92d");
     }
 
     #[test]
     fn matches_independent_vector_chat_body() {
         let body = "{\"model\":\"deepseek-v4-flash\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}".as_bytes();
-        assert_eq!(sign_for(body),
-            "f07c6fabaf977c81364b3acfced0a3f96c395e740db6502384af3b60f747fa9b");
+        assert_eq!(sign_for(body), "63ea88e62c10ba80866b48fe2cd71ec9aaa5d0aba0b3ccfc6a5a6a2d6b0f0aa0");
     }
 
     #[test]
     fn canonical_shape_matches_official_client() {
         assert_eq!(canonical(PATH, TS, NONCE, KEY_ID, "abc"),
             format!("POST\n{PATH}\n{TS}\n{NONCE}\n{KEY_ID}\nabc"));
+        assert_eq!(canonical(PATH, TS, NONCE, KEY_ID, "abc").matches('\n').count(), 5);
     }
 
     #[test]

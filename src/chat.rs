@@ -202,6 +202,10 @@ impl Output {
 
 pub fn forward(mut params: Value) -> Result<()> {
     let mut body = sdk::take_body(&mut params).unwrap_or(Value::Null);
+    // 宿主在 `conversation` 参数中下发 `session`（rpc.rs），对应官方条件发送的 `x-atomcode-session-id`。
+    let session_id = params["session"].as_str()
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(128).collect::<String>())
+        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     drop(params);
     if !body.is_object() { return Err(Error::http(400, "请求体必须是 JSON 对象")); }
     let requested = body["model"].as_str().filter(|name| !name.trim().is_empty())
@@ -209,15 +213,20 @@ pub fn forward(mut params: Value) -> Result<()> {
     body["model"] = json!(models::wire_id(requested));
     // 宿主 `conversation` 契约固定走流式并自行聚合非流式结果。
     body["stream"] = json!(true);
-    // 不默认注入 stream_options：源插件不注入该字段，未经真实上游验证前避免未知参数触发 400。
+    // 不注入 stream_options：官方二进制中不存在该字段（已证实），与官方保持一致。
 
     let token = account::ensure()?;
-    let url = format!("{}/chat/completions", upstream::gateway_base());
+    let url = upstream::CHAT_URL;
     let bytes = serde_json::to_vec(&body).map_err(|_| Error::http(400, "InsCode 请求体无法编码"))?;
     drop(body);
     let mut base_headers = upstream::headers(Some(&token));
     base_headers["accept"] = json!("text/event-stream");
-    let headers = sign::headers(&url, &bytes, base_headers)?;
+    base_headers["content-type"] = json!("application/json");
+    if let Some(sid) = session_id {
+        base_headers["x-atomcode-session-id"] = json!(sid);
+    }
+    // canonical path 显式使用官方写死的 `/coding/v1/chat/completions`（同时与请求 URL path 一致）。
+    let headers = sign::headers(upstream::CHAT_CANONICAL_PATH, &bytes, base_headers)?;
     let response = http::open_raw("POST", &url, headers, Some(&bytes))?;
     drop(bytes);
     if !(200..300).contains(&response.status) {

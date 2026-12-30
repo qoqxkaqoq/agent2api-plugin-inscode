@@ -1,8 +1,8 @@
 {
   "id": "agent2api-wasm-inscode",
   "name": "InsCode",
-  "description": "接入 CSDN InsCode 免费额度（taotoken 网关）：浏览器 OAuth 登录、X-Tt 签名对话、模型目录与 5 小时免费额度窗口查询。",
-  "version": "0.1.3",
+  "description": "接入 CSDN InsCode 免费额度（协议对齐官方 v2.4.5 客户端）：浏览器 OAuth 登录与自动续签、X-Tt 签名对话、套餐可用模型富元数据目录与 5 小时额度窗口查询。",
+  "version": "0.2.0",
   "protocol": 1,
   "license": "AGPL-3.0-only",
   "provider_category": "agent",

@@ -1,39 +1,38 @@
-//! 浏览器 OAuth 登录（sid 会话绑定）与手动 API Key 方式。
+//! 浏览器 OAuth 登录（sid 会话认领）与手动 API Key 方式（对齐官方 v2.4.5 `auth.rs`）。
 //!
-//! 流程与 magpie-inscode `oauth.mjs` 一致：
+//! 官方链路（已逐函数核验）：
+//! 1. 前端 `crypto.randomUUID()` 生成 `sid`，打开 `https://taotoken.net/oauth?sid=<sid>`（仅一个 query 参数）；
+//!    本地登记 `sid` 300 秒有效，前端每 2000ms 调一次 `auth_login_complete`，5 分钟超时；
+//! 2. `auth_login_complete` 发 `POST https://api.taotoken.net/v1/codex/session/{sid}/complete?deviceId=<device_id>`，
+//!    空 body、无 Authorization、无 Content-Type，仅带 `X-Tt-Device-Id` 与每次新生成的 `x-inscode-tt-request-id`；
+//! 3. 状态解析（`0x141011842`）严格区分大小写只识别 `SUCCESS` / `EXPIRED` / `CONSUMED`：
+//!    - `SUCCESS`：取 `data.token`、`tokenExpiresAt`、`username`、`nickname`、`avatar`、`apiKey|apikey` 与
+//!      `signKey|sign_key`（内层 `keyId|key_id`、`signKey|sign_key`、`expireAt|expire_at`），**立即停止轮询**；
+//!    - `EXPIRED` / `CONSUMED`：终态失败（`登录会话已过期，请重新登录` / `登录会话已被领取，请重新登录`）；
+//!    - `WAITING` / `PENDING` / **其它任意状态值** 一律视为 `pending` 继续轮询；
+//!    - 传输错误、非 2xx HTTP、解析失败、`code != 200` 均视为瞬时错误（`transient_error`），前端继续重试（最多 10 次），
+//!      绝不因单次 401/403 直接判死登录流程。
 //!
-//! 1. 插件生成随机 UUID `sid` 与 `deviceId`，打开 `https://taotoken.net/oauth?sid=<sid>`；
-//! 2. 用户在页面完成授权，页面把 sid 绑定到账号（`/api/v1/codex/session/{sid}/bind`）；
-//! 3. 插件按宿主轮询调用 `POST https://api.taotoken.net/v1/codex/session/{sid}/complete?deviceId=…`
-//!    （免鉴权、空请求体，带 `x-tt-device-id` 头）直到 `data.status === "SUCCESS"`，
-//!    取回 `apiKey`、`signKey`、资料与 `codingPlan`。
-//!
-//! 宿主集成要求：必须声明 `login.interaction.v1`（或 `login.callback.v1`），宿主才会在
-//! `login.start` 注入 `params["flow"]` 并据此隔离 `state::Scope::Login` 命名空间。
+//! 宿主集成：必须声明 `login.interaction.v1`，宿主才会在 `login.start` 注入 `params["flow"]` 并隔离 `Scope::Login` 状态。
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
-use base64::{engine::general_purpose::STANDARD, Engine};
 
-use super::{account, upstream};
+use super::{account, errors, upstream};
 
-/// 与源插件 `/FAIL|ERROR|EXPIRED|REJECTED?|DENIED|CONSUMED|UNAUTHORIZED|INVALID|BOUND/i` 子串语义对应。
-const TERMINAL_MARKERS: [&str; 9] = [
-    "FAIL", "ERROR", "EXPIRED", "REJECT", "DENIED", "CONSUMED", "UNAUTHORIZED", "INVALID", "BOUND",
-];
-
-pub fn is_terminal_status(status_upper: &str) -> bool {
-    let upper = status_upper.to_ascii_uppercase();
-    TERMINAL_MARKERS.iter().any(|marker| upper.contains(marker))
+pub fn is_terminal_status(status: &str) -> bool {
+    matches!(status.trim(), "EXPIRED" | "CONSUMED")
 }
 
-fn terminal_message(status_upper: &str) -> String {
-    if ["EXPIRED", "BOUND", "CONSUMED"].iter().any(|m| status_upper.contains(m)) {
-        "InsCode 授权链接已过期或已被使用，请重新登录".to_string()
-    } else if ["UNAUTHORIZED", "INVALID"].iter().any(|m| status_upper.contains(m)) {
-        "无法确认 InsCode 授权会话（设备未通过或会话无效），请更新插件或重新发起登录".to_string()
-    } else {
-        format!("InsCode 授权失败（状态 {status_upper}），请重新登录")
+fn terminal_message(status: &str) -> String {
+    match status.trim() {
+        "EXPIRED" => "InsCode 登录会话已过期，请重新登录".to_string(),
+        "CONSUMED" => "InsCode 登录会话已被领取，请重新登录".to_string(),
+        _ => format!("InsCode 授权失败（状态 {status}），请重新登录"),
     }
+}
+
+fn pending_hint(message: impl Into<String>) -> Value {
+    json!({ "state": "pending", "hint": errors::truncate_utf8(&message.into(), 240) })
 }
 
 pub fn methods() -> Value {
@@ -46,41 +45,20 @@ pub fn methods() -> Value {
             { "key": "keyId", "type": "text", "label": "签名 Key ID（keyId，可选）", "optional": true },
             { "key": "signKey", "type": "text", "label": "签名密钥（signKey，base64，可选）", "secret": true, "optional": true },
             { "key": "deviceId", "type": "text", "label": "设备 ID（deviceId，可选）", "optional": true }
-          ], "instructions": "粘贴 API Key（字段名 apiKey）即可添加账号；对话需要同时补齐签名密钥字段 keyId 与 signKey（base64）。手动 Key 无会话 sid，不能自动刷新或回读额度。" }
+          ], "instructions": "粘贴 API Key（字段名 apiKey）即可添加账号；对话需要同时补齐签名密钥字段 keyId 与 signKey（base64）。手动 Key 无 OAuth access_token，不能通过官方续期接口自动续签或查询需要 OAuth 令牌的额度。" }
     ] })
 }
 
-/// 由宿主安全随机数生成 UUID v4 字符串。
-fn uuid_v4() -> Result<String> {
-    let random = sdk::host("random.bytes", json!({ "length": 16 }))?;
-    let bytes = STANDARD.decode(random.as_str().unwrap_or(""))
-        .map_err(|_| Error::new("宿主随机数无效"))?;
-    if bytes.len() != 16 { return Err(Error::new("宿主随机数长度无效")); }
-    let mut bytes = bytes;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        hex[0..4].concat(), hex[4..6].concat(), hex[6..8].concat(), hex[8..10].concat(), hex[10..16].concat()
-    ))
-}
-
+/// 单次 session-complete 请求（仅登录轮询 `poll` 使用，登录成功后不再调用）。
 pub fn fetch_session_once(sid: &str, device_id: &str) -> Result<Value> {
     fetch_session_once_timeout(sid, device_id, 15_000)
 }
 
-/// 单次 session-complete 请求（`poll`、额度回读与 `token.refresh` 共用）。
-///
-/// 与源一致发送空请求体（`body: None`），超时通过 `http.timeout.v1` 传递。
-/// HTTP 401/403 按源语义视为端点/设备被拒（不会自愈）。
+/// 单次 session-complete 请求：POST、空 body、带 `X-Tt-Device-Id` 与 `x-inscode-tt-request-id`，不带 Content-Type。
 pub fn fetch_session_once_timeout(sid: &str, device_id: &str, timeout_ms: u64) -> Result<Value> {
     let url = upstream::bind_url(sid, device_id);
-    let response = http::open_timeout("POST", &url, upstream::bind_headers(device_id), None, timeout_ms)?;
-    if matches!(response.status, 401 | 403) {
-        return Err(Error::http(401, "InsCode 会话端点拒绝请求（设备未通过或会话已失效）")
-            .with_code("inscode_bind_unauthorized"));
-    }
+    let headers = upstream::bind_headers(device_id)?;
+    let response = http::open_timeout("POST", &url, headers, None, timeout_ms)?;
     upstream::response_json(response)
 }
 
@@ -88,18 +66,19 @@ pub fn start(params: &Value) -> Result<Value> {
     if params["payload"]["methodIndex"].as_u64().unwrap_or(0) != 0 {
         return Err(Error::http(400, "此登录方式应通过账号表单提交"));
     }
-    let sid = uuid_v4()?;
-    let device_id = uuid_v4()?;
+    let sid = upstream::uuid_v4()?;
+    let device_id = upstream::uuid_v4()?;
     let flow = account::text(params, &["flow"]);
     if flow.is_empty() { return Err(Error::new("主程序未分配登录流程（请确认已声明 login.interaction.v1）")); }
     let snapshot = sdk::state::get(sdk::state::Scope::Login, "session", 1)?;
+    // 官方 auth_register_login 登记 sid 有效窗口为 300 秒（0x12c）。
     if !snapshot.compatible || !sdk::state::compare_exchange(sdk::state::Scope::Login, "session", 1,
-        snapshot.revision, json!({ "sid": sid, "deviceId": device_id }), 600_000)? {
+        snapshot.revision, json!({ "sid": sid, "deviceId": device_id }), 300_000)? {
         return Err(Error::new("登录状态已变化，请重新发起"));
     }
     let url = format!("{}?sid={sid}", upstream::OAUTH_URL);
     Ok(json!({
-        "flow": flow, "url": url, "poll_interval_ms": 1500,
+        "flow": flow, "url": url, "poll_interval_ms": 2000,
         "instructions": "在打开的 InsCode 授权页完成登录；完成后回到这里等待几秒即可。",
         "external_browser": false, "allowed_hosts": [],
         "login_ui": { "browserMode": "choice", "manualCallback": false, "callbackInput": "url",
@@ -116,31 +95,26 @@ pub fn poll(params: &Value) -> Result<Value> {
     if sid.is_empty() {
         return Ok(json!({ "state": "failed", "message": "InsCode 登录已取消或过期，请重新发起" }));
     }
-    let pending = || json!({ "state": "pending" });
     let payload = match fetch_session_once(&sid, &device_id) {
         Ok(value) => value,
-        Err(error) if error.code.as_deref() == Some("inscode_bind_unauthorized") => {
-            return Ok(json!({ "state": "failed", "message": error.message }));
-        }
         Err(error) => {
-            // 非 401/403 的临时错误继续按宿主节奏轮询，同时把原因放进 message 便于排查。
-            return Ok(json!({ "state": "pending", "message": format!("等待授权完成（最近一次回读失败：{}）", error.message) }));
+            // 与官方一致：传输/HTTP/业务码/解析错误均为瞬时错误，返回 pending 并附 hint，不终止登录。
+            return Ok(pending_hint(format!("等待授权完成（最近一次会话检查未完成：{}）", error.message)));
         }
     };
     let data = if payload["data"].is_object() { &payload["data"] } else { &payload };
-    let status = account::text(data, &["status"]).to_ascii_uppercase();
+    let status = account::text(data, &["status"]);
+    // 官方区分大小写只匹配 SUCCESS / EXPIRED / CONSUMED，其余值（含 WAITING/PENDING/未知值）一律 pending。
     if status != "SUCCESS" {
         if is_terminal_status(&status) {
             return Ok(json!({ "state": "failed", "message": terminal_message(&status) }));
         }
-        return Ok(pending());
+        return Ok(json!({ "state": "pending" }));
     }
-    // 与源一致：SUCCESS 但凭据尚未生成完整时继续轮询，而不是一次报错终止整个登录。
     let mut secret = match account::bundle_with_session(&payload, None, true, &sid, &device_id) {
         Ok(secret) => secret,
-        Err(_) => return Ok(json!({ "state": "pending", "message": "授权已确认，正在等待凭据生成…" })),
+        Err(_) => return Ok(pending_hint("授权已确认，正在等待 InsCode 下发完整凭据…")),
     };
-    // 双保险：本次登录确定使用的 sid / deviceId 必须持久化，供签名与后续回读复用。
     secret["sid"] = json!(sid);
     if !device_id.is_empty() { secret["deviceId"] = json!(device_id); }
     if !sdk::state::compare_exchange(sdk::state::Scope::Login, "session", 1,
@@ -164,27 +138,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_status_matching_is_substring_based() {
-        for status in ["FAILED", "BIND_FAILED", "EXPIRED", "SESSION_EXPIRED", "BOUND", "CONSUMED",
-            "REJECTED", "REJECTED_BY_USER", "DENIED", "UNAUTHORIZED", "INVALID"] {
-            assert!(is_terminal_status(status), "{status} 应为终态");
+    fn terminal_status_matches_official_exact_variants_only() {
+        assert!(is_terminal_status("EXPIRED"));
+        assert!(is_terminal_status("CONSUMED"));
+        for status in ["", "WAITING", "PENDING", "SUCCESS", "PROCESSING", "FAILED", "BIND_FAILED",
+            "SESSION_EXPIRED", "BOUND", "REJECTED", "REJECTED_BY_USER", "DENIED", "UNAUTHORIZED", "INVALID"] {
+            assert!(!is_terminal_status(status), "{status} 按官方解析器应为非终态（pending）");
         }
-        for status in ["", "WAITING", "PENDING", "SUCCESS", "PROCESSING"] {
-            assert!(!is_terminal_status(status), "{status} 不应判为终态");
-        }
-        assert!(terminal_message("BOUND").contains("已被使用"));
-        assert!(terminal_message("INVALID").contains("会话无效"));
+        assert!(terminal_message("CONSUMED").contains("已被领取"));
+        assert!(terminal_message("EXPIRED").contains("已过期"));
     }
 
     #[test]
-    fn manual_method_prompts_match_normalize_keys() {
-        let methods = methods();
-        let manual = &methods["methods"][1];
-        let keys: Vec<&str> = manual["prompts"].as_array().unwrap().iter()
-            .filter_map(|p| p["key"].as_str()).collect();
-        assert_eq!(keys, vec!["apiKey", "keyId", "signKey", "deviceId"]);
-        let labels: Vec<&str> = manual["prompts"].as_array().unwrap().iter()
-            .filter_map(|p| p["label"].as_str()).collect();
-        assert!(labels.iter().all(|l| !l.is_empty()));
+    fn pending_hint_uses_host_hint_field_and_bounded_length() {
+        let v = pending_hint("x".repeat(1000));
+        assert_eq!(v["state"], "pending");
+        assert!(v.get("message").is_none(), "宿主 LoginPoll::Pending 字段名是 hint，不是 message");
+        assert!(v["hint"].as_str().unwrap().len() <= 240);
     }
 }
