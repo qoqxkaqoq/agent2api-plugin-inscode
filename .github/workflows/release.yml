@@ -1,0 +1,80 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要构建并发布到的标签（格式必须为 v<pack.json.version>）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码（仓库根目录应含 pack.json / wasm.json）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: 准备 Rust 与 wasm32-unknown-unknown target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+
+      - name: 准备 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 校验 tag、pack.json 与 Cargo.toml 版本一致
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const pack = JSON.parse(fs.readFileSync('pack.json', 'utf8'));
+          const cargo = fs.readFileSync('Cargo.toml', 'utf8');
+          const expected = `v${pack.version}`;
+          if (process.env.RELEASE_TAG !== expected) {
+            throw new Error(`tag 必须为 ${expected}（与 pack.json.version 一致），当前为 ${process.env.RELEASE_TAG}`);
+          }
+          const pkgBlock = /\[package\]([\s\S]*?)(?=\n\[|$)/.exec(cargo)?.[1] || '';
+          const cargoVer = /\bversion\s*=\s*"([^"]+)"/.exec(pkgBlock)?.[1];
+          if (cargoVer !== pack.version) throw new Error(`Cargo.toml version ${cargoVer} 与 pack.json ${pack.version} 不一致`);
+          NODE
+
+      - name: 运行单元测试、WASM 沙箱冒烟测试并打安装包
+        shell: bash
+        run: node scripts/pack.mjs
+
+      - name: 创建或更新正式 Release 并上传规范命名资产
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          ID=$(node -p "require('./pack.json').id")
+          VER=$(node -p "require('./pack.json').version")
+          ZIP="dist/${ID}-${VER}-wasm32-unknown-unknown.zip"
+          SHA="${ZIP}.sha256"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP" "$SHA" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ZIP" "$SHA" --title "$RELEASE_TAG" --generate-notes
+          fi
+          echo "已发布安装资产：${ZIP}（sha256 见同名 .sha256 文件）"
