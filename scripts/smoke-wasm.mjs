@@ -602,6 +602,65 @@ async function main() {
     assert(sent.body == null)
   })
 
+  await test('usage.query 兼容 TaoToken 网页 snake_case buckets：quota_code/usage_percent/end_time 也能显示 5h 窗口', () => {
+    const rec = host.accounts.get(oauthCtx.accountId)
+    rec.secret.accessToken = 'oauth-access-token-refreshed-002'
+    rec.secret.tokenExpiresAt = String(host.now + 3_600_000)
+    rec.secret.models = []
+    host.sessions.clear()
+    host.resetHttp()
+    host.pushHttp({
+      urlMatch: 'coding_plan/overview',
+      body: {
+        code: 200, msg: 'success',
+        data: {
+          goodsName: 'Coding Plan Free', planTier: 'free', periodEnd: '2027-01-29 12:29:12',
+          buckets: [
+            { quota_code: '5_hour', usage_percent: '0', end_time: '2026-12-30 18:00:00' },
+            { quota_code: '1_week', usage_percent: 12.5, end_time: '2027-01-05 00:00:00' },
+          ],
+        },
+      },
+    })
+    const reply = rpc('usage.query', { account: oauthCtx.accountId })
+    assert(reply.result, JSON.stringify(reply.error || reply))
+    assert.equal(reply.result.unit, '%')
+    assert.equal(reply.result.available, 100, 'usage_percent 字符串 0 应解析为已用 0%、剩余 100%')
+    assert.equal(reply.result.wallets.length, 1)
+    assert.equal(reply.result.windows.length, 1)
+    assert.equal(reply.result.windows[0].window, '5h')
+    assert.equal(reply.result.subscription.status, 'active')
+    assert.equal(reply.result.subscription.planName, 'Coding Plan Free')
+    assert(reply.result.windows[0].resetsAt > 0)
+  })
+
+  await test('usage.query 概览成功但无 5h 桶时，提示带上上游实际桶代码/字段便于定位', () => {
+    const rec = host.accounts.get(oauthCtx.accountId)
+    rec.secret.accessToken = 'oauth-access-token-refreshed-002'
+    rec.secret.tokenExpiresAt = String(host.now + 3_600_000)
+    rec.secret.models = []
+    delete rec.secret.buckets
+    host.sessions.clear()
+    host.resetHttp()
+    host.pushHttp({
+      urlMatch: 'coding_plan/overview',
+      body: {
+        code: 200, msg: 'success',
+        data: {
+          goodsName: 'Coding Plan Free', planTier: 'free',
+          buckets: [{ quota_code: '1_week', usage_percent: 20, end_time: '2027-01-05 00:00:00' }],
+        },
+      },
+    })
+    const reply = rpc('usage.query', { account: oauthCtx.accountId })
+    assert(reply.result, JSON.stringify(reply.error || reply))
+    assert.equal(reply.result.available, null)
+    assert.equal(reply.result.subscription.status, 'unknown')
+    const note = reply.result.subscription.note
+    assert(note.includes('未解析到 5 小时额度窗口'), note)
+    assert(note.includes('1_week'), note)
+  })
+
   await test('usage.query：overview 401 内部触发官方 /auth/token/refresh 并自动重试一次，CAS 写回 accessToken 与 signKey', () => {
     const rec = host.accounts.get(oauthCtx.accountId)
     rec.secret.accessToken = 'oauth-access-token-before-refresh-001'

@@ -58,27 +58,70 @@ fn non_negative_num(value: &Value) -> Option<f64> {
     num(value).filter(|n| *n >= 0.0)
 }
 
-fn bucket_code(bucket: &Value) -> &str {
-    bucket["quotaCode"].as_str().or_else(|| bucket["quota_code"].as_str()).unwrap_or("")
+fn bucket_code(bucket: &Value) -> String {
+    // 官方桌面端解析器（0x14103dc0f）与网页读 `quotaCode` / `quota_code`；
+    // 后者是 TaoToken 网页 `buckets[]` 的真实键名，不能只认 camelCase。
+    ["quotaCode", "quota_code"]
+        .iter()
+        .find_map(|key| bucket.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn bucket_value<'a>(bucket: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    bucket.get(camel).or_else(|| bucket.get(snake)).filter(|v| !v.is_null())
 }
 
 fn bucket_used_percent(bucket: &Value) -> Option<f64> {
-    num(&bucket["usagePercent"]).or_else(|| num(&bucket["usage_percent"]))
+    // 官方网页 `usage_percent` 可能是字符串或数字；`num` 两种都收。
+    bucket_value(bucket, "usagePercent", "usage_percent").and_then(num)
 }
 
 fn bucket_end_time(bucket: &Value) -> Value {
-    let v = if !bucket["endTime"].is_null() { &bucket["endTime"] } else { &bucket["end_time"] };
-    v.clone()
+    bucket_value(bucket, "endTime", "end_time").cloned().unwrap_or(Value::Null)
+}
+
+fn is_five_hour_code(code: &str) -> bool {
+    matches!(code, "5_hour" | "5h" | "5hours" | "5_hours" | "5-hour" | "5_hours_window")
 }
 
 fn five_hour_buckets(buckets: &Value) -> Vec<&Value> {
     buckets.as_array().into_iter().flatten()
-        .filter(|bucket| bucket_code(bucket) == FIVE_HOUR_CODE)
+        .filter(|bucket| is_five_hour_code(&bucket_code(bucket)))
         .collect()
 }
 
 pub(crate) fn has_five_hour_window(buckets: &Value) -> bool {
     five_hour_buckets(buckets).into_iter().any(|bucket| bucket_used_percent(bucket).is_some())
+}
+
+/// 仅用于诊断：实时概览成功但没解析出 5 小时桶时，把上游实际返回的桶代码/键名写进提示。
+fn bucket_diagnostics(buckets: Option<&Value>) -> String {
+    let Some(list) = buckets.and_then(Value::as_array) else {
+        return "上游未返回 buckets 数组".to_string();
+    };
+    if list.is_empty() {
+        return "上游 buckets 为空数组".to_string();
+    }
+    let mut codes: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    for bucket in list.iter().take(8) {
+        let code = bucket_code(bucket);
+        if code.is_empty() {
+            let object_keys = bucket.as_object().map(|map| {
+                let mut ks: Vec<String> = map.keys().cloned().collect();
+                ks.sort();
+                ks.join(",")
+            }).unwrap_or_else(|| "non-object".to_string());
+            if !keys.contains(&object_keys) { keys.push(object_keys); }
+        } else if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !codes.is_empty() { parts.push(format!("已返回桶：{}", codes.join("、"))); }
+    if !keys.is_empty() { parts.push(format!("未识别的桶字段：{}", keys.join("；"))); }
+    if parts.is_empty() { "上游未返回可识别的桶".to_string() } else { parts.join("；") }
 }
 
 fn usage_unavailable(message: impl Into<String>) -> Error {
@@ -247,7 +290,7 @@ pub(crate) fn merge_free_tokens(base: Option<Value>, secret: &Value, entries: &[
     result
 }
 
-pub(crate) fn shape(secret: &Value, buckets: Option<&Value>, stale_note: Option<&str>) -> Value {
+pub(crate) fn shape(secret: &Value, buckets: Option<&Value>, stale_note: Option<&str>, empty_bucket_note: Option<&str>) -> Value {
     let mut wallets: Vec<Value> = Vec::new();
     let mut window_cards: Vec<Value> = Vec::new();
     let mut first_reset_ms: Option<i64> = None;
@@ -319,7 +362,8 @@ pub(crate) fn shape(secret: &Value, buckets: Option<&Value>, stale_note: Option<
         subscription["note"] = json!(note);
         result["warnings"] = json!([note]);
     } else if !has_wallets {
-        subscription["note"] = json!("实时额度概览成功，但暂未返回 5 小时额度桶（该桶通常在窗口产生用量后出现）");
+        let detail = empty_bucket_note.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("上游未返回桶详情");
+        subscription["note"] = json!(format!("实时额度概览成功，但未解析到 5 小时额度窗口（{detail}）"));
     }
     result["subscription"] = subscription;
     result["quotaSources"] = quota_sources;
@@ -471,8 +515,13 @@ fn fetch_5h_window(secret_in: &Value, marked_relogin: bool) -> FiveHourOutcome {
         Ok(data) => {
             let display_secret = merge_plan_display(&secret, &data);
             let chosen = data.get("buckets").filter(|v| v.is_array());
+            let empty_note = if has_five_hour_window(chosen.unwrap_or(&Value::Null)) {
+                None
+            } else {
+                Some(bucket_diagnostics(chosen))
+            };
             // 若实时概览成功但完全没有桶（含5h/周/月全空），视为 Miss 让上层回退，而不是用空卡片盖掉可用免费 Tokens。
-            FiveHourOutcome::Live(shape(&display_secret, chosen, None))
+            FiveHourOutcome::Live(shape(&display_secret, chosen, None, empty_note.as_deref()))
         }
         Err((_status, reason)) => FiveHourOutcome::Miss(reason),
     }
@@ -691,7 +740,7 @@ pub fn query(params: &Value) -> Result<Value> {
 
             if !marked_relogin && snapshot_has_5h {
                 let note = format!("{overview_miss}；以下为上次保存的 5 小时额度快照（非实时）");
-                let result = shape(&secret, snapshot_buckets.as_ref(), Some(&note));
+                let result = shape(&secret, snapshot_buckets.as_ref(), Some(&note), None);
                 let _ = sdk::session_put(&cache_key, result.clone(), STALE_CACHE_TTL_MS);
                 return Ok(result);
             }
@@ -762,7 +811,7 @@ mod tests {
     #[test]
     #[allow(dead_code)]
     fn merge_free_tokens_keeps_existing_5h_window_cards() {
-        let base5h = shape(&json!({ "plan": "Free Plan" }), Some(&json!([{ "quotaCode": "5_hour", "usagePercent": 40, "endTime": "2026-10-29 03:30:05" }])), None);
+        let base5h = shape(&json!({ "plan": "Free Plan" }), Some(&json!([{ "quotaCode": "5_hour", "usagePercent": 40, "endTime": "2026-10-29 03:30:05" }])), None, None);
         let entries = vec![FreeTokenEntry { model_id: "deepseek-flash".to_string(), left: 90_000.0, free: Some(100_000.0), expire_ms: None }];
         let out = merge_free_tokens(Some(base5h), &json!({}), &entries, Some("另附 5 小时窗口剩余 60%"));
         assert_eq!(out["windows"].as_array().unwrap().len(), 1, "5h 窗口卡片保留");
@@ -778,7 +827,7 @@ mod tests {
             { "quotaCode": "5_hour", "startTime": "2026-10-28 22:30:05", "endTime": "2026-10-29 03:30:05", "usagePercent": 43.33 },
             { "quotaCode": "1_week", "usagePercent": 80 }
         ]);
-        let out = shape(&secret, Some(&buckets), None);
+        let out = shape(&secret, Some(&buckets), None, None);
         assert_eq!(out["unit"], "%");
         assert_eq!(out["subscription"]["status"], "active");
         assert_eq!(out["subscription"]["planName"], "Free Plan");
@@ -801,11 +850,30 @@ mod tests {
             { "quota_code": "1_month", "usage_percent": 3 }
         ]);
         assert!(has_five_hour_window(&buckets));
-        let out = shape(&json!({}), Some(&buckets), None);
+        let out = shape(&json!({}), Some(&buckets), None, None);
         assert_eq!(out["wallets"].as_array().unwrap().len(), 1);
         assert!((out["wallets"][0]["remaining"].as_f64().unwrap() - 87.5).abs() < 1e-9);
         assert_eq!(out["wallets"][0]["resetAt"], "2026-10-29 03:30");
         assert!(out["wallets"][0]["resetsAt"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn empty_bucket_diagnostics_explain_upstream_shape() {
+        let out = shape(&json!({}), Some(&json!([])), None, Some("上游 buckets 为空数组"));
+        let note = out["subscription"]["note"].as_str().unwrap();
+        assert!(note.contains("未解析到 5 小时额度窗口"), "{note}");
+        assert!(note.contains("上游 buckets 为空数组"), "{note}");
+        assert_eq!(out["subscription"]["status"], "unknown");
+        assert!(out["available"].is_null());
+
+        // 上游只返回了无法识别的桶时，提示应带上实际代码/字段名，便于现场定位。
+        let buckets = json!([{ "quota_code": "1_week", "usage_percent": 20 }]);
+        let diag = bucket_diagnostics(Some(&buckets));
+        assert!(diag.contains("1_week"), "{diag}");
+        let out2 = shape(&json!({}), Some(&buckets), None, Some(&diag));
+        let note2 = out2["subscription"]["note"].as_str().unwrap();
+        assert!(note2.contains("1_week"), "{note2}");
+        assert!(note2.contains("未解析到 5 小时额度窗口"), "{note2}");
     }
 
     #[test]

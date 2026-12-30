@@ -57,7 +57,8 @@
   - `webToken` 表单字段与 `account.normalize` 解析逻辑保留兼容（旧账号配置不报错），但当前版本不展示、不使用它查额度。
 - **5 小时免费额度查询**（`usage.query`，当前唯一展示的余额，彻底解决登录后查余额报 `WAITING` 的问题）：
   - 改用官方账户菜单「套餐用量」同源接口：**`GET https://api.taotoken.net/v1/codex/coding_plan/overview`**（`Authorization: Bearer <accessToken>` + `x-inscode-tt-request-id`，不签名、**不依赖 sid、不调用 `/complete`**）；
-  - 解析 `data.buckets` 的 `quotaCode == "5_hour"`（兼容 snake_case 别名）与 `usagePercent`（已用百分比，剩余 `100 - used`），以及 `goodsName`/`planTier`/`periodEnd`；`endTime` 支持 `YYYY-MM-DD HH:mm` 与带秒格式；只输出 5 小时窗口，输出宿主标准 `available`、`wallets`、`windows`、`subscription`、`quotaSources`；
+  - 解析 `data.buckets` 的 `quotaCode == "5_hour"`（兼容网页真实键名 `quota_code`，以及 `5h` 等别名）与 `usagePercent`/`usage_percent`（已用百分比，剩余 `100 - used`），以及 `goodsName`/`planTier`/`periodEnd`；`endTime`/`end_time` 支持 `YYYY-MM-DD HH:mm` 与带秒格式；只输出 5 小时窗口，输出宿主标准 `available`、`wallets`、`windows`、`subscription`、`quotaSources`；
+  - 概览成功但没解析到 5h 桶时，`subscription.note` 会带上上游实际返回的桶代码/字段名（例如 `已返回桶：1_week`），不再只给一句模糊提示；
   - **官方 401 / 临期处理在插件内部完成**：`accessToken` 临期 60 秒先自动续期；额度接口 401 时内部刷新 OAuth 令牌并重试一次，**绝不把 401 抛给宿主全局红错链**；
   - 实时成功返回 `status: "active"` 并缓存 60 秒；持续失败时有 5h 快照且未标 `needsRelogin` → 回退快照 `Ok`（`unknown` + 非实时提示，缓存 30 秒）；无快照或已标 `needsRelogin` → 返回宿主标准码 `usage_unavailable`（HTTP 503，`unqueried` 用量提示、`NoUsageRetry`，不设也不清 `needsRelogin`）。手动 `apiKey` 无 `accessToken` 时也尝试 `Bearer apiKey` 探测一次，失败同样不报错标重登。常规查询只读，不写 `account.update`。
 - **签名密钥与 OAuth 刷新**（`token.refresh` / `token.expiring`）：
@@ -120,10 +121,10 @@ node scripts/pack.mjs
 ```
 
 这一条命令会依次完成：
-1. `cargo test --locked`（52 个 Rust 单元测试：签名向量、错误分类、时间解析、账号身份隔离、字段映射等）；
+1. `cargo test --locked`（53 个 Rust 单元测试：签名向量、错误分类、时间解析、账号身份隔离、字段映射等）；
 2. `cargo build --release --target wasm32-unknown-unknown --locked`（显式独立 `target-dir` + 解析 Cargo JSON 产物路径，不受外层目录或其他 Cargo workspace 干扰）；
 3. WASM 魔数/大小、导入模块（仅允许 `agent2api`，无 WASI）、必需导出（`memory`、`a2a_abi_version`、`a2a_alloc`、`a2a_call`、`a2a_message_limit`）检查；
-4. `scripts/smoke-wasm.mjs`：在 Node 内置 V8 WebAssembly 引擎中真实实例化 `.wasm` 跑 20 组沙箱集成测试（可用 `--skip-smoke` 跳过）；
+4. `scripts/smoke-wasm.mjs`：在 Node 内置 V8 WebAssembly 引擎中真实实例化 `.wasm` 跑 22 组沙箱集成测试（可用 `--skip-smoke` 跳过）；
 5. 严格 JSON 校验（拒绝重复键、UTF-8 BOM、超深嵌套）、收集图标与 `licenses/` 许可文本、生成确定性 Deflate 安装包；
 6. 自校验 ZIP 本地头/中央目录一致性、ASCII 安全路径、无 `ui/`、根级 `pack.json`/`wasm.json`/入口 `.wasm` 齐全。
 

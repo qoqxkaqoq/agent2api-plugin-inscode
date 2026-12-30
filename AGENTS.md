@@ -129,7 +129,8 @@ node scripts/smoke-wasm.mjs dist/../target/agent2api-pack/wasm32-unknown-unknown
   - **绝不向宿主返回 HTTP 401 或 `relogin_required`**（宿主 `usage_query.rs` 收到 401 会走外部 `token.refresh` 并把失败拼成红字错误；收到 `relogin_required` 会直接标 `needsRelogin`）。OAuth 临期 60s 主动刷新与 401 后刷新重试一次都在插件内部通过 `account::refresh_secret()` 完成（它会自己拿 `AccountLock` 并 CAS 写回）。
   - 实时 `data.buckets` 成功返回 `shape(..., None)`（有 5h 桶时 `subscription.status: "active"`，缓存 60s）。`usage.query` 自身只读不写 `account.update`。
   - 持续失败：有 5h 快照且未标 `needsRelogin` → 回退快照 `Ok`（`status: "unknown"` + `note`/`warnings` 非实时提示，缓存 30s）；无快照或已标 `needsRelogin` → 返回 **`usage_unavailable`（HTTP 503）**（宿主内置 `NoUsageRetry` + usage notice `unqueried`；非 403 不清 `needsRelogin`）。
-  - 桶解析兼容 `quotaCode|quota_code`、`usagePercent|usage_percent`、`endTime|end_time`（camelCase 为主，线上实测来自 `0x14103dc0f`）；只取 `"5_hour"`，`usagePercent` 为已用百分比；时间解析兼容无秒 `YYYY-MM-DD HH:mm`（UTC+8）；缺失百分比不编造剩余 100%。
+  - 桶解析兼容 `quotaCode|quota_code`、`usagePercent|usage_percent`、`endTime|end_time`（**TaoToken 网页真实键名是 snake_case**，桌面解析器 `0x14103dc0f` 为 camelCase，两边都要认；另兼容 `5h` 别名）；只取 `"5_hour"`，`usagePercent` 为已用百分比；时间解析兼容无秒 `YYYY-MM-DD HH:mm`（UTC+8）；缺失百分比不编造剩余 100%。
+  - 概览成功但无 5h 桶时，`shape(..., empty_bucket_note)` 把 `bucket_diagnostics()` 的实际桶代码/字段名写进 `subscription.note`，方便现场定位（不要只报「暂未返回」）。
 - **免费 Tokens 已停用（`v0.2.3` 起，不要再接回 `usage.query`）**：
   - 用户明确要求「100,000 Tokens 太少，不显示了」；`usage.query` 现在**只查 5h `coding_plan/overview`**，5h 实时成功即返回，失败回退 5h 快照，否则 `usage_unavailable`（503）。
   - 不得再请求 `POST /v1/goods/models/model_detail`，不得再生成 `free_token_quota` 钱包卡片或 `freeTokens` 字段，也不得消费 `webToken`。`extract_goods_free_tokens` / `merge_free_tokens` 等仅作离线解析测试保留；改这里等于逆向用户意图，勿动。
